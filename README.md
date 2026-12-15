@@ -16,6 +16,16 @@ banks visible. On single-DME cars (only 0x12) the app detects the
 missing second DME automatically and switches to a single-dial
 layout (see DME MODE below); values are never averaged there either.
 
+## Screenshots
+
+Simulator renders (1440x540):
+
+| ![Shift dashboard](screenshots/shift-sim.png) | ![Launch timer](screenshots/shift-launch.png) |
+|---|---|
+| *SHIFT — twin-bank shift-light dashboard* | *LAUNCH — sprint timer and splits* |
+| ![Warm-up dials](screenshots/shift-warmup.png) | ![Options](screenshots/shift-options.png) |
+| *WARM-UP — oil, coolant and transmission* | *OPTIONS — units, shift point and DME mode* |
+
 ## Sections
 
 - **SHIFT** — converging shift-light segments (outer pairs first,
