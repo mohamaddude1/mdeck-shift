@@ -10,6 +10,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "core.hpp"  // DmeMode (kDmeAuto/kDmeTwin/kDmeSingle)
 namespace mdeck {
 
 enum Units { kKmh=0, kMph=1 };
@@ -34,10 +35,12 @@ struct Settings {
   int shift_rpm;  // kShiftRpmMin..kShiftRpmMax, step kShiftRpmStep
   int mode;       // PageMode shown (section + SHIFT sub-page combined)
   int shift_page; // last SHIFT sub-page (FULL/GEAR/RPM), restored by tab
-  int warm_target;  // oil-temp ready target, deg C (S63 unverified)
+  int warm_target;  // oil-temp ready target, deg C (unverified)
+  int dme_mode;     // DmeMode: Auto (detect) / Twin / Single
   int best_ms[kSplitCount];  // launch records, 0 = none yet
   Settings():units(kKmh),shift_rpm(kShiftRpmDefault),mode(kPageFull),
-             shift_page(kPageFull),warm_target(kWarmTargetDefault){
+             shift_page(kPageFull),warm_target(kWarmTargetDefault),
+             dme_mode(kDmeAuto){
     for(int i=0;i<kSplitCount;i++) best_ms[i]=0; }
 };
 inline Settings clamp_settings(Settings s){
@@ -53,10 +56,20 @@ inline Settings clamp_settings(Settings s){
                 kWarmTargetStep;
   if(s.warm_target<kWarmTargetMin) s.warm_target=kWarmTargetMin;
   if(s.warm_target>kWarmTargetMax) s.warm_target=kWarmTargetMax;
+  if(s.dme_mode<kDmeAuto) s.dme_mode=kDmeAuto;
+  if(s.dme_mode>kDmeSingle) s.dme_mode=kDmeSingle;
   for(int i=0;i<kSplitCount;i++)
     if(s.best_ms[i]<500||s.best_ms[i]>120000) s.best_ms[i]=0;
   return s; }
 inline const char* units_name(int u){ return u==kMph?"mph":"km/h"; }
+inline const char* dme_mode_name(int m){
+  return m==kDmeTwin?"TWIN":m==kDmeSingle?"SINGLE":"AUTO"; }
+inline const char* dme_mode_key(int m){
+  return m==kDmeTwin?"twin":m==kDmeSingle?"single":"auto"; }
+inline int dme_mode_from_key(const char*v){
+  if(v&&!strcmp(v,"twin")) return kDmeTwin;
+  if(v&&!strcmp(v,"single")) return kDmeSingle;
+  return kDmeAuto; }
 inline const char* mode_name(int m){
   return m==kPageGear?"GEAR":m==kPageRpm?"RPM":
          m==kPageLaunch?"LAUNCH":m==kPageWarm?"WARM-UP":"FULL"; }
@@ -85,9 +98,10 @@ inline float speed_scale_max(int units){ return units==kMph?160.0f:200.0f; }
 inline int serialize_settings(const Settings&s,char*out,size_t n){
   Settings c=clamp_settings(s);
   int w=snprintf(out,n,"units=%s\nshift_rpm=%d\nmode=%s\n"
-                       "shift_page=%s\nwarm_target=%d\n",
+                       "shift_page=%s\nwarm_target=%d\ndme_mode=%s\n",
                   c.units==kMph?"mph":"kmh",c.shift_rpm,mode_key(c.mode),
-                  mode_key(c.shift_page),c.warm_target);
+                  mode_key(c.shift_page),c.warm_target,
+                  dme_mode_key(c.dme_mode));
   for(int i=0;i<kSplitCount&&w>0&&(size_t)w<n;i++)
     if(c.best_ms[i]>0)
       w+=snprintf(out+w,n-w,"best_%d=%d\n",kSplitKmh[i],c.best_ms[i]);
@@ -109,6 +123,7 @@ inline Settings parse_settings(const char*text){
         int sp=mode_from_key(v);
         if(sp<kShiftPageCount) s.shift_page=sp; }
       else if(!strcmp(line,"warm_target")) s.warm_target=atoi(v);
+      else if(!strcmp(line,"dme_mode")) s.dme_mode=dme_mode_from_key(v);
       else for(int i=0;i<kSplitCount;i++){ char k[16];
         snprintf(k,sizeof k,"best_%d",kSplitKmh[i]);
         if(!strcmp(line,k)) s.best_ms[i]=atoi(v); }
@@ -151,11 +166,16 @@ inline bool apply_live_setting(Settings&s,const char*key,const char*value){
       if(v==kChoices[i]) ok=true;
     if(!ok) return false;
     s.warm_target=v; }
+  else if(!strcmp(key,"dme_mode")){
+    if(!strcmp(value,"auto")||!strcmp(value,"twin")||
+       !strcmp(value,"single")) s.dme_mode=dme_mode_from_key(value);
+    else return false; }
   else return false;
   s=clamp_settings(s);
   return s.units!=before.units||s.shift_rpm!=before.shift_rpm||
          s.mode!=before.mode||s.shift_page!=before.shift_page||
-         s.warm_target!=before.warm_target; }
+         s.warm_target!=before.warm_target||
+         s.dme_mode!=before.dme_mode; }
 // Dual-source precedence (no app->Manager write API): a live value is
 // applied when it changes while running, or at startup when it differs
 // from the last live value this app recorded (phone edit while closed).
@@ -258,8 +278,9 @@ inline WarmStatus warm_status(bool oil_valid,float oil_min,
   return kWarmCold; }
 
 // ---- Options menu / page UI state machine ----
-// Rows: 0 units, 1 shift point, 2 page/mode, 3 warm-up target, 4 done.
-static const int kMenuRows=5;
+// Rows: 0 units, 1 shift point, 2 page/mode, 3 warm-up target,
+// 4 DME mode (Auto/Twin/Single), 5 done.
+static const int kMenuRows=6;
 enum ToastKind { kToastNone=0, kToastSaved, kToastNotSaved };
 struct UiState {
   Settings set; LaunchState launch;
@@ -305,10 +326,13 @@ inline bool adjust_setting(Settings&s,int row,int dir){
   else if(row==3){ s.warm_target+=dir*kWarmTargetStep;
     if(s.warm_target<kWarmTargetMin)s.warm_target=kWarmTargetMin;
     if(s.warm_target>kWarmTargetMax)s.warm_target=kWarmTargetMax; }
+  else if(row==4){ int dm=s.dme_mode+dir;  // AUTO->TWIN->SINGLE, clamped
+    s.dme_mode=dm<kDmeAuto?kDmeAuto:(dm>kDmeSingle?kDmeSingle:dm); }
   s=clamp_settings(s);
   return s.units!=before.units||s.shift_rpm!=before.shift_rpm||
          s.mode!=before.mode||s.shift_page!=before.shift_page||
-         s.warm_target!=before.warm_target; }
+         s.warm_target!=before.warm_target||
+         s.dme_mode!=before.dme_mode; }
 // Wheel: menu closed -> cycle SHIFT sub-pages only (LAUNCH/WARM-UP
 // ignore the wheel; the top menu is not scroll). Menu open -> scroll
 // rows, or adjust the value while editing. True = settings changed.
@@ -416,13 +440,16 @@ inline Rect top_tab_hit(int i){
 inline int top_tab_at(int x,int y){
   for(int i=0;i<kSectionCount;i++) if(rect_hit(top_tab_hit(i),x,y)) return i;
   return -1; }
-static const Rect kMenuPanel={420,72,600,404};
+// 6 rows: panel 58..482, rows pitch 54 from y+72 (last row ends
+// 446), hint line below at panel bottom-30; fits 1440x540 with the
+// saved toast (494) clear underneath.
+static const Rect kMenuPanel={420,58,600,424};
 inline Rect menu_row_rect(int row){
-  Rect r={kMenuPanel.x+28,kMenuPanel.y+80+row*56,kMenuPanel.w-56,48};
+  Rect r={kMenuPanel.x+28,kMenuPanel.y+72+row*54,kMenuPanel.w-56,46};
   return r; }
-// Row hit area fills the 56px pitch (no dead gap between rows).
+// Row hit area fills the 54px pitch (no dead gap between rows).
 inline Rect menu_row_hit(int row){
-  Rect r=menu_row_rect(row); r.y-=4; r.h=56; return r; }
+  Rect r=menu_row_rect(row); r.y-=4; r.h=54; return r; }
 // Launch ARM/RESET button, inside the timer card (drawn in
 // app_render page_launch; hit padded for a finger).
 static const Rect kLaunchArmBtn={70,384,220,52};
@@ -476,7 +503,7 @@ inline bool ui_swipe_menu(UiState&u,int x,int y,int dx,int dy){
     for(int k=0;k<(n<0?-n:n);k++)
       if(adjust_setting(u.set,i,n<0?-1:1)) changed=true;
     return changed; }
-  int n=swipe_steps(dy,52);  // dy<0 (up) -> n<0 -> sel increases
+  int n=swipe_steps(dy,54);  // dy<0 (up) -> n<0 -> sel increases
   u.sel-=n; u.editing=false;
   if(u.sel<0)u.sel=0; if(u.sel>=kMenuRows)u.sel=kMenuRows-1;
   return false; }

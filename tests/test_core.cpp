@@ -363,4 +363,88 @@ int main(){
   CK(290-kRpmArcRad-11>88);          // rpm page arc clear of strip
   CK(112+kWarmDialRad+11<=436/2+6);  // warm twin inside its card
   CK(1184+kWarmTransRad+11<1402);    // trans dial inside its card
+
+  // Single/twin-DME detector: a miss counts only when the other DME
+  // answered the same cycle; both silent = unknown (twin kept);
+  // answering again = present immediately; inconclusive = no evidence.
+  { DmeDetector d;
+    CK(d.presence[0]==kDmeUnknown&&d.presence[1]==kDmeUnknown);
+    for(int i=0;i<10;i++){ d.feed(0,-1,false); d.feed(1,-1,false); }
+    CK(d.presence[0]==kDmeUnknown&&d.presence[1]==kDmeUnknown);
+    CK(d.miss[0]==0&&d.miss[1]==0);              // both silent: no count
+    d.feed(0,1,false); CK(d.presence[0]==kDmePresent);
+    for(int i=0;i<kDmeAbsentMisses-1;i++) d.feed(1,-1,true);
+    CK(d.presence[1]==kDmeUnknown);              // not yet proven absent
+    CK(d.feed(1,-1,true)&&d.presence[1]==kDmeAbsent);
+    CK(d.feed(1,1,true)&&d.presence[1]==kDmePresent&&d.miss[1]==0);
+    for(int i=0;i<kDmeAbsentMisses;i++) d.feed(1,0,true);
+    CK(d.presence[1]==kDmePresent);              // inconclusive: kept
+    for(int i=0;i<kDmeAbsentMisses;i++) d.feed(1,-1,false);
+    CK(d.presence[1]==kDmePresent);              // other silent: no count
+    // Intermittent answers reset the miss streak.
+    DmeDetector e; e.feed(0,1,false);
+    for(int i=0;i<kDmeAbsentMisses-1;i++) e.feed(1,-1,true);
+    e.feed(1,1,true);
+    for(int i=0;i<kDmeAbsentMisses-1;i++) e.feed(1,-1,true);
+    CK(e.presence[1]==kDmePresent); }
+  // Layout decision: Auto single only when one absent + other present;
+  // forced Twin/Single win; single bank is 0x12 unless only 0x13 lives.
+  { State st; int sb=-1;
+    CK(!single_dme_layout(kDmeAuto,st,&sb)&&sb==0);   // unknown: twin
+    CK(single_dme_layout(kDmeSingle,st,&sb));
+    st.dme_presence[0]=kDmePresent; st.dme_presence[1]=kDmeAbsent;
+    CK(single_dme_layout(kDmeAuto,st,&sb)&&sb==0);
+    CK(!single_dme_layout(kDmeTwin,st,&sb));
+    st.dme_presence[0]=kDmeAbsent; st.dme_presence[1]=kDmePresent;
+    CK(single_dme_layout(kDmeAuto,st,&sb)&&sb==1);
+    st.dme_presence[1]=kDmeAbsent;
+    CK(!single_dme_layout(kDmeAuto,st,&sb));          // both absent: twin
+    st.dme_presence[0]=kDmePresent; st.dme_presence[1]=kDmePresent;
+    CK(!single_dme_layout(kDmeAuto,st,&sb)); }
+  // Single RPM source: that DME only, never the other bank, never an
+  // average; car-data fallback when the single DME is not fresh.
+  { State st; float out=0; bool cd=false;
+    st.bank[0].rpm.valid=true; st.bank[0].rpm.value=3000;
+    st.bank[0].rpm.at_ms=1000;
+    st.bank[1].rpm.valid=true; st.bank[1].rpm.value=7000;
+    st.bank[1].rpm.at_ms=1000;
+    CK(effective_rpm(st,1000,&out,&cd,0)&&!cd&&near(out,3000));
+    CK(effective_rpm(st,1000,&out,&cd,1)&&!cd&&near(out,7000));
+    CK(effective_rpm(st,1000,&out,&cd,-1)&&near(out,7000));  // twin: higher
+    st.cd_rpm.valid=true; st.cd_rpm.value=812; st.cd_rpm.at_ms=9000;
+    CK(effective_rpm(st,9000,&out,&cd,0)&&cd&&near(out,812)); }
+  // DME MODE setting: default Auto, persist round-trip, live mirror,
+  // menu row direction-set clamped AUTO->TWIN->SINGLE.
+  { Settings s; CK(s.dme_mode==kDmeAuto);
+    char buf[256]; s.dme_mode=kDmeSingle;
+    serialize_settings(s,buf,sizeof buf);
+    CK(parse_settings(buf).dme_mode==kDmeSingle);
+    CK(parse_settings("dme_mode=twin\n").dme_mode==kDmeTwin);
+    CK(parse_settings("dme_mode=sideways\n").dme_mode==kDmeAuto);
+    CK(parse_settings("units=mph\n").dme_mode==kDmeAuto);  // old file
+    Settings l;
+    CK(apply_live_setting(l,"dme_mode","single")&&l.dme_mode==kDmeSingle);
+    CK(!apply_live_setting(l,"dme_mode","single"));        // no change
+    CK(!apply_live_setting(l,"dme_mode","both")&&l.dme_mode==kDmeSingle);
+    CK(apply_live_setting(l,"dme_mode","auto")&&l.dme_mode==kDmeAuto);
+    UiState u; ui_push(u); ui_wheel(u,4); CK(u.sel==4);    // DME MODE row
+    CK(ui_tilt(u,1)&&u.set.dme_mode==kDmeTwin);
+    CK(ui_tilt(u,1)&&u.set.dme_mode==kDmeSingle);
+    CK(!ui_tilt(u,1)&&u.set.dme_mode==kDmeSingle);         // clamped
+    CK(ui_tilt(u,-1)&&u.set.dme_mode==kDmeTwin);
+    Rect r4=menu_row_rect(4);
+    CK(ui_touch_menu(u,r4.x+r4.w-20,r4.y+20)&&u.set.dme_mode==kDmeSingle);
+    CK(ui_touch_menu(u,r4.x+20,r4.y+20)&&u.set.dme_mode==kDmeTwin); }
+  // Menu geometry: 6 rows fit 1440x540, no overlap, hint below rows.
+  CK(kMenuRows==6);
+  CK(kMenuPanel.x>=0&&kMenuPanel.y>=0);
+  CK(kMenuPanel.x+kMenuPanel.w<=1440&&kMenuPanel.y+kMenuPanel.h<=540);
+  for(int i=0;i<kMenuRows;i++){ Rect r=menu_row_rect(i);
+    CK(r.y>=kMenuPanel.y&&r.y+r.h<=kMenuPanel.y+kMenuPanel.h-30);
+    CK(menu_row_at(r.x+r.w/2,r.y+r.h/2)==i);
+    if(i) CK(r.y>=menu_row_rect(i-1).y+menu_row_rect(i-1).h); }
+  // Single layout geometry: large RPM dial clear of gear card/screen;
+  // warm-up single dial inside its card.
+  CK(1110-kRpmArcRad-11>870&&1110+kRpmArcRad+11<=1402);
+  CK(218+kWarmTransRad+11<=436);
   printf("%d/%d passed\n",total-fails,total); return fails?1:0; }

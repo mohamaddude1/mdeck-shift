@@ -47,7 +47,8 @@ for setting in settings:
             and all(CHOICE.fullmatch(c) for c in choices)
             and parts[2] in choices), f"invalid setting: {setting}"
     keys.add(parts[0])
-assert {"units", "shift_rpm", "mode", "debug_log"} <= keys, \
+assert {"units", "shift_rpm", "mode", "warm_target", "dme_mode",
+        "debug_log"} <= keys, \
     f"OPTIONS mirrors missing: {keys}"
 # package.py presentation limits: property label|value, text lines.
 for prop in args.get("--property", []):

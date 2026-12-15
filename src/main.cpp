@@ -27,13 +27,17 @@ static nbt::app::Lifecycle* g_lc=NULL;
 // (NBT_DATA_DIR/settings.txt). No data dir -> defaults, nothing written
 // anywhere else. Main thread only (input callbacks + render loop).
 static UiState g_ui; static char g_settings_path[512]="";
-static const char* kVersion="0.3.1";
+static const char* kVersion="0.3.2";
 static bool g_options_saved=false;  // settings.txt existed at load
+// DME mode mirrored for the poll thread (g_ui is main-thread only).
+static volatile int g_dme_mode=kDmeAuto;
+static void sync_dme_mode(){ g_dme_mode=g_ui.set.dme_mode; }
 // Persist + toast the result on screen (SETTINGS SAVED / NOT SAVED):
 // called on every settings change and when the Options menu closes,
 // so the driver always gets confirmation. Never claims saved on a
 // failed write.
 static bool save_settings(bool toast=true){
+  sync_dme_mode();
   bool ok=false;
   if(!g_settings_path[0])
     nbt::app::log_info("settings: no data dir, not saved");
@@ -68,7 +72,7 @@ static void load_settings(const char*data_dir){
     return; }
   g_options_saved=true;
   char buf[512]; size_t n=fread(buf,1,sizeof buf-1,f); fclose(f); buf[n]=0;
-  g_ui.set=parse_settings(buf);
+  g_ui.set=parse_settings(buf); sync_dme_mode();
   nbt::app::log_info("settings loaded units=%s shift_rpm=%d mode=%s",
     units_name(g_ui.set.units),g_ui.set.shift_rpm,mode_name(g_ui.set.mode)); }
 // Live-settings (Manager/phone mirror of OPTIONS; see settings.hpp for
@@ -78,10 +82,11 @@ static void load_settings(const char*data_dir){
 // No data dir: no marker/OPTIONS persistence, live values apply as-is.
 static char g_live_path[512]="";
 static void apply_live_settings(nbt::app::Lifecycle&lc,bool startup){
-  static const char*kKeys[4]={"units","shift_rpm","mode","warm_target"};
+  static const char*kKeys[5]={"units","shift_rpm","mode","warm_target",
+                              "dme_mode"};
   // Marker: previous live snapshot, same key=value shape as settings.txt
   // (shift_rpm as a number, units kmh/mph, mode full/gear/rpm).
-  char marker[4][16]={"","","",""}; bool have_marker=false;
+  char marker[5][16]={"","","","",""}; bool have_marker=false;
   if(g_live_path[0]){ FILE*f=fopen(g_live_path,"r");
     if(f){ have_marker=true; char buf[256];
       size_t n=fread(buf,1,sizeof buf-1,f); fclose(f); buf[n]=0;
@@ -89,10 +94,12 @@ static void apply_live_settings(nbt::app::Lifecycle&lc,bool startup){
       snprintf(marker[0],sizeof marker[0],"%s",m.units==kMph?"mph":"kmh");
       snprintf(marker[1],sizeof marker[1],"%d",m.shift_rpm);
       snprintf(marker[2],sizeof marker[2],"%s",mode_key(m.mode));
-      snprintf(marker[3],sizeof marker[3],"%d",m.warm_target); } }
+      snprintf(marker[3],sizeof marker[3],"%d",m.warm_target);
+      snprintf(marker[4],sizeof marker[4],"%s",
+               dme_mode_key(m.dme_mode)); } }
   bool changed=false, seen=false;
-  char cur[4][16]={"","","",""};
-  for(int i=0;i<4;i++){
+  char cur[5][16]={"","","","",""};
+  for(int i=0;i<5;i++){
     const char*v=lc.settings().get(kKeys[i]);
     if(!v) continue; seen=true;
     snprintf(cur[i],sizeof cur[i],"%s",v);
@@ -109,13 +116,14 @@ static void apply_live_settings(nbt::app::Lifecycle&lc,bool startup){
   // Record the live snapshot just seen (merge: keep marker values for
   // keys the manager did not supply this time).
   if(seen&&g_live_path[0]){
-    char buf[192];
+    char buf[224];
     const char*u=cur[0][0]?cur[0]:(have_marker?marker[0]:"kmh");
     const char*r=cur[1][0]?cur[1]:(have_marker?marker[1]:"6800");
     const char*md=cur[2][0]?cur[2]:(have_marker?marker[2]:"full");
     const char*wt=cur[3][0]?cur[3]:(have_marker?marker[3]:"90");
+    const char*dm=cur[4][0]?cur[4]:(have_marker?marker[4]:"auto");
     snprintf(buf,sizeof buf,"units=%s\nshift_rpm=%s\nmode=%s\n"
-             "warm_target=%s\n",u,r,md,wt);
+             "warm_target=%s\ndme_mode=%s\n",u,r,md,wt,dm);
     char tmp[544]; snprintf(tmp,sizeof tmp,"%s.tmp",g_live_path);
     FILE*f=fopen(tmp,"w");
     if(f){ fputs(buf,f); fflush(f); fsync(fileno(f));
@@ -188,6 +196,16 @@ static void put(int bank,int ci,Reading r){ pthread_mutex_lock(&g_mu);
 static bool rd(nbt::app::Diag&d,uint8_t ecu,uint16_t did,uint8_t*buf,size_t*n){
   uint8_t nrc=0; *n=0;
   return d.read(ecu,did,buf,64,n,&nrc)==nbt::app::Diag::kOk && *n>0; }
+// Presence probe (RPM DID): diag kOk (even an NRC, size 0) proves the
+// ECU answered; timeout/no-route is a miss; anything else (busy,
+// refused, no channel) is inconclusive. 1 / -1 / 0 for DmeDetector.
+static int probe(nbt::app::Diag&d,uint8_t ecu,uint8_t*buf,size_t*n){
+  uint8_t nrc=0; *n=0;
+  nbt::app::Diag::Status st=d.read(ecu,0x4000,buf,64,n,&nrc);
+  if(st==nbt::app::Diag::kOk) return 1;
+  if(st==nbt::app::Diag::kTimeout||st==nbt::app::Diag::kNoRoute)
+    return -1;
+  return 0; }
 static void poll_car_data(nbt::app::CarData&car,uint64_t t){
   // Names declared --bridge-cds (release/package.args), nf-gauges route.
   // Raw JSON logged on change: speed unit is unconfirmed (shown km/h)
@@ -222,18 +240,51 @@ static void* poll_thread(void*){
   nbt::app::log_info("mdeck-shift diag %s car-data %s",
     diag_ok?"ready":"unavailable",car_ok?"ready":"unavailable");
   uint8_t buf[64]; size_t n=0; uint64_t last_cd=0,last_temp=0;
+  DmeDetector det; uint64_t last_probe[2]={0,0};
   while(g_run){ uint64_t t=nbt::app::monotonic_ms();
-    if(diag_ok) for(int b=0;b<2;b++){
-      // Twin-DME diag primary; a failed/NRC read invalidates that bank
-      // so car-data RPM fallback can take over (never averaged).
-      if(rd(diag,bank_ecu(b),0x4000,buf,&n)) put(b,-1,dec_rpm_4000(buf,n,t));
-      else { Reading inv; inv.at_ms=t; put(b,-1,inv); } }
+    if(diag_ok){
+      // Probe both DMEs first (RPM DID): presence feeds the
+      // single/twin layout. A miss only counts when the other DME
+      // answered this same cycle; both silent stays unknown (twin).
+      // A proven-absent DME is skipped and reprobed every
+      // kDmeReprobeMs; forced Single skips DME2 entirely, forced
+      // Twin probes always. Answering again = present immediately.
+      int res[2]={0,0}; bool probed[2]={false,false};
+      Reading rpmr[2];
+      for(int b=0;b<2;b++){
+        if(g_dme_mode==kDmeSingle&&b==1) continue;
+        if(det.presence[b]==kDmeAbsent&&g_dme_mode!=kDmeTwin&&
+           t-last_probe[b]<kDmeReprobeMs) continue;
+        last_probe[b]=t; probed[b]=true;
+        res[b]=probe(diag,bank_ecu(b),buf,&n);
+        rpmr[b].at_ms=t;
+        if(res[b]>0&&n>0) rpmr[b]=dec_rpm_4000(buf,n,t); }
+      for(int b=0;b<2;b++) if(probed[b]){
+        bool other=probed[1-b]&&res[1-b]>0;
+        if(det.feed(b,res[b],other))
+          nbt::app::log_info("dme %02x presence=%s (mode=%s)",
+            bank_ecu(b),det.presence[b]==kDmeAbsent?"absent":
+            (det.presence[b]==kDmePresent?"present":"unknown"),
+            dme_mode_key(g_dme_mode)); }
+      pthread_mutex_lock(&g_mu);
+      g_state.dme_presence[0]=det.presence[0];
+      g_state.dme_presence[1]=det.presence[1];
+      pthread_mutex_unlock(&g_mu);
+      for(int b=0;b<2;b++){
+        // Skipped (absent/forced-single) bank invalidated so no
+        // stale value can leak into the layout; never averaged.
+        if(probed[b]) put(b,-1,rpmr[b]);
+        else { Reading inv; inv.at_ms=t; put(b,-1,inv); } } }
     if(diag_ok&&t-last_temp>=1000){ last_temp=t;
       // Warm-up temps at 1 Hz (slow values; RPM stays every loop):
       // oil 5822 + coolant 4300 per bank (never averaged), trans
-      // EGS 0x18 DID 6000. Failed reads invalidate -> "--".
+      // EGS 0x18 DID 6000. Failed reads invalidate -> "--". An
+      // absent/forced-single DME2 is not read at all.
       for(int b=0;b<2;b++){ uint8_t ecu=bank_ecu(b); Reading inv;
         inv.at_ms=t;
+        bool skip=(g_dme_mode==kDmeSingle&&b==1)||
+                  (det.presence[b]==kDmeAbsent&&g_dme_mode!=kDmeTwin);
+        if(skip){ put(b,1,inv); put(b,2,inv); continue; }
         if(rd(diag,ecu,0x5822,buf,&n)) put(b,1,dec_oil_temp(buf,n,t));
         else put(b,1,inv);
         if(rd(diag,ecu,0x4300,buf,&n)) put(b,2,dec_coolant(buf,n,t));
@@ -334,8 +385,9 @@ int main(int argc,char**argv){
     glDrawArrays(GL_TRIANGLE_STRIP,0,4); video.swap();
     // Status capability: <=24-char line, tick() sends at most 1 Hz and
     // reloads live-settings; apply phone edits the frame they arrive.
-    float rpm=0; bool from_cd=false;
-    bool rpm_ok=effective_rpm(snap,now,&rpm,&from_cd);
+    float rpm=0; bool from_cd=false; int sb=0;
+    bool single=single_dme_layout(g_ui.set.dme_mode,snap,&sb);
+    bool rpm_ok=effective_rpm(snap,now,&rpm,&from_cd,single?sb:-1);
     char gear[8]; gear_text(gear,sizeof gear,snap.gear);
     if(!snap.gear.valid||!fresh_gear(snap.gear,now))
       snprintf(gear,sizeof gear,"--");

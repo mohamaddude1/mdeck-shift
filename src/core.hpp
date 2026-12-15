@@ -132,21 +132,66 @@ static const Channel kChannels[] = {
 };
 static const int kChannelCount=9;
 struct BankState { Reading ch[9]; Reading rpm; };
+// Single/twin-DME compatibility: some powertrains have only DME 0x12.
+// Presence is tri-state per bank; absence is only declared after
+// repeated no-answers while the other DME answered the same cycle
+// (proving the diag route), so a dead gateway/ignition-off (both
+// silent = unknown) never collapses the layout. A DME that answers
+// again is present immediately.
+enum DmePresence { kDmeUnknown=0, kDmePresent=1, kDmeAbsent=2 };
+enum DmeMode { kDmeAuto=0, kDmeTwin=1, kDmeSingle=2 };
+static const int kDmeAbsentMisses=4;
+static const uint64_t kDmeReprobeMs=5000;  // absent DME reprobe period
+struct DmeDetector {
+  int presence[2]; int miss[2];
+  DmeDetector(){ presence[0]=presence[1]=kDmeUnknown; miss[0]=miss[1]=0; }
+  // result: 1 answered (diag kOk incl. NRC), -1 miss (timeout/no
+  // route), 0 inconclusive (busy/refused/no channel: no evidence).
+  // A miss only counts when the other DME answered the same cycle.
+  // Returns true when presence changed.
+  bool feed(int bank,int result,bool other_answered){
+    int before=presence[bank];
+    if(result>0){ presence[bank]=kDmePresent; miss[bank]=0; }
+    else if(result<0&&other_answered){
+      if(++miss[bank]>=kDmeAbsentMisses) presence[bank]=kDmeAbsent;
+    }
+    return presence[bank]!=before; }
+};
 struct State { BankState bank[2]; Reading trans; Reading speed; Gear gear;
+  int dme_presence[2];
   Reading cd_rpm; Reading cd_coolant; Reading cd_oil;  // car-data fallback
   int cd_mode; bool cd_mode_valid; bool sim; bool diag_ok; bool car_data_ok;
   State():cd_mode(0),cd_mode_valid(false),sim(false),diag_ok(false),
-          car_data_ok(false){} };
+          car_data_ok(false){
+    dme_presence[0]=dme_presence[1]=kDmeUnknown; } };
+// Layout decision: forced Single/Twin wins; Auto goes single only
+// when exactly one DME is proven absent and the other present
+// (both unknown/silent keeps the twin layout). *bank = the DME to
+// show in single layout (0x12 normally; 0x13 if only it answered).
+inline bool single_dme_layout(int mode,const State&s,int*bank){
+  int b=(s.dme_presence[0]==kDmeAbsent&&
+         s.dme_presence[1]==kDmePresent)?1:0;
+  if(bank)*bank=b;
+  if(mode==kDmeSingle) return true;
+  if(mode==kDmeTwin) return false;
+  return s.dme_presence[b]==kDmePresent&&
+         s.dme_presence[1-b]==kDmeAbsent; }
 // Effective RPM: fresh twin-DME diag first (higher bank, never averaged),
 // car-data only when neither bank is fresh/valid. False = show "--".
-inline bool effective_rpm(const State&s,uint64_t now_ms,float*out,bool*from_cd){
+inline bool effective_rpm(const State&s,uint64_t now_ms,float*out,
+                          bool*from_cd,int single_bank){
   bool diag=false; float hi=0;
-  for(int b=0;b<2;b++) if(fresh(s.bank[b].rpm,now_ms)){
-    if(!diag||s.bank[b].rpm.value>hi) hi=s.bank[b].rpm.value; diag=true; }
+  for(int b=0;b<2;b++){
+    if(single_bank>=0&&b!=single_bank) continue;  // single: that DME only
+    if(fresh(s.bank[b].rpm,now_ms)){
+      if(!diag||s.bank[b].rpm.value>hi) hi=s.bank[b].rpm.value;
+      diag=true; } }
   if(diag){ *out=hi; if(from_cd)*from_cd=false; return true; }
   if(fresh(s.cd_rpm,now_ms)){ *out=s.cd_rpm.value;
     if(from_cd)*from_cd=true; return true; }
   if(from_cd)*from_cd=false; return false; }
+inline bool effective_rpm(const State&s,uint64_t now_ms,float*out,bool*from_cd){
+  return effective_rpm(s,now_ms,out,from_cd,-1); }
 // Lamps from HIGHER bank rpm (never averaged); flash if either at shift point.
 inline int shift_lamps(float rpm,float shift_rpm,int total){
   if(rpm<shift_rpm-2500) return 0;

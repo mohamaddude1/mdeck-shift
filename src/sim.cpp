@@ -85,4 +85,20 @@ int main(int argc,char**argv){ const char*out=argc>1?argv[1]:"."; char p[512];
   s.trans.value=24; s.cd_oil.value=38; s.cd_coolant.value=52;
   render_shift(fb,s,0,u);
   snprintf(p,sizeof p,"%s/shift-warmup-cold.ppm",out); write_ppm(p);
+    // Single-DME (Auto-detected: 0x12 present, 0x13 absent): SHIFT
+  // large RPM dial, RPM page, WARM-UP single oil/coolant dials.
+  // Bank 2 values are poisoned high to prove they never leak in.
+  s=sim_shift(); s.dme_presence[1]=kDmeAbsent;
+  s.bank[1].rpm.value=7900; s.bank[1].ch[1].value=150;
+  s.bank[1].ch[2].value=140;
+  u=UiState(); render_shift(fb,s,0,u);
+  snprintf(p,sizeof p,"%s/shift-single.ppm",out); write_ppm(p);
+  u.set.mode=kPageRpm; render_shift(fb,s,0,u);
+  snprintf(p,sizeof p,"%s/shift-single-rpm.ppm",out); write_ppm(p);
+  u.set.mode=kPageWarm; render_shift(fb,s,0,u);
+  snprintf(p,sizeof p,"%s/shift-single-warmup.ppm",out); write_ppm(p);
+  // Options menu with the DME MODE row selected (6 rows fit).
+  s=sim_shift(); u=UiState(); u.menu_open=true; u.sel=4; u.editing=true;
+  render_shift(fb,s,0,u);
+  snprintf(p,sizeof p,"%s/shift-options-dme.ppm",out); write_ppm(p);
   return 0; }

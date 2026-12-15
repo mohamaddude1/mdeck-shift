@@ -42,22 +42,28 @@ inline void shift_strip(FB&f,float hi,bool rpm_valid,int shift_rpm,
     rrect(f,x,72,54,10,5,on?c:kBorder,on?1:0.95f);
     if(!on) rrect(f,x+1,73,52,8,4,kFace,0.9f); } }
 // Shared live values for every page.
-struct Live { float rr,lr,hi; bool rpm_valid,rpm_cd,flash,spd_valid,gear_valid; };
+struct Live { float rr,lr,hi; bool rpm_valid,rpm_cd,flash,spd_valid,gear_valid;
+  bool single; int sb; };  // single-DME layout + the DME it shows
 inline Live live_of(const State&s,const Settings&set,uint64_t now_ms){
   Live L; L.rr=fresh(s.bank[0].rpm,now_ms)?s.bank[0].rpm.value:0;
   L.lr=fresh(s.bank[1].rpm,now_ms)?s.bank[1].rpm.value:0;
-  // Twin-DME diag primary (higher bank, never averaged); car-data RPM
-  // fallback only when neither bank is fresh/valid.
+  L.single=single_dme_layout(set.dme_mode,s,&L.sb);
+  // Twin: higher bank, never averaged. Single: that DME only.
+  // Car-data RPM fallback only when no shown bank is fresh/valid.
   L.hi=0; L.rpm_cd=false;
-  L.rpm_valid=effective_rpm(s,now_ms,&L.hi,&L.rpm_cd);
-  L.flash=L.rpm_valid&&shift_flash(L.rpm_cd?L.hi:L.rr,L.rpm_cd?L.hi:L.lr,
-                                   (float)set.shift_rpm,now_ms);
+  L.rpm_valid=effective_rpm(s,now_ms,&L.hi,&L.rpm_cd,
+                            L.single?L.sb:-1);
+  float fr=L.rpm_cd?L.hi:(L.single?(L.sb?L.lr:L.rr):L.rr);
+  float fl=L.rpm_cd?L.hi:(L.single?(L.sb?L.lr:L.rr):L.lr);
+  L.flash=L.rpm_valid&&shift_flash(fr,fl,(float)set.shift_rpm,now_ms);
   L.spd_valid=fresh(s.speed,now_ms);
   L.gear_valid=fresh_gear(s.gear,now_ms); return L; }
 inline void rpm_pill(FB&f,float cx,float cy,const State&s,const Live&L,
-                     uint64_t now_ms){
+                     uint64_t now_ms,const Settings&set){
   char b[48];  // twin banks stay visible, never merged
   if(L.rpm_cd) snprintf(b,sizeof b,"CAR DATA RPM %.0f",L.hi);
+  else if(L.single) snprintf(b,sizeof b,"SINGLE DME%s",
+    set.dme_mode==kDmeAuto?" \xC2\xB7 AUTO":"");
   else { char rb[12],lb[12];
     if(fresh(s.bank[0].rpm,now_ms))snprintf(rb,sizeof rb,"%.0f",L.rr);
     else snprintf(rb,sizeof rb,"--");
@@ -98,18 +104,20 @@ inline void page_full(FB&f,const State&s,const Settings&set,const Live&L,
   // (shift-300 .. shift+400, crimson above; 6500-7200 at the default).
   static const char*rpm_nums[]={"0","4","8"};
   Col rc=L.hi>=set.shift_rpm?kRed:kIceLite;  // amber is tick zone only
-  open_arc(f,1110,302,kFullArcRad,L.rpm_valid?L.hi/8000.0f:0,L.rpm_valid,rc,20,
+  // Single-DME: one large RPM dial (184, clear of the gear card).
+  float rrad=L.single?kRpmArcRad:kFullArcRad;
+  open_arc(f,1110,302,rrad,L.rpm_valid?L.hi/8000.0f:0,L.rpm_valid,rc,20,
            rpm_nums,3);
   { const float a0=2.356f,span=4.712f;
     float z0=(set.shift_rpm-300)/8000.0f,z1=(set.shift_rpm+400)/8000.0f;
-    arc(f,1110,302,kFullArcRad+11,5,a0+span*z0,a0+span*z1,kAmber,0.9f);
-    arc(f,1110,302,kFullArcRad+11,5,a0+span*z1,a0+span,kRed,0.9f); }
+    arc(f,1110,302,rrad+11,5,a0+span*z0,a0+span*z1,kAmber,0.9f);
+    arc(f,1110,302,rrad+11,5,a0+span*z1,a0+span,kRed,0.9f); }
   text_c(f,1110,214,"RPM",18,kMuted,6);
   if(L.rpm_valid){ char b[16];
     snprintf(b,sizeof b,"%.0f",L.hi); text_c(f,1110,246,b,84,kWhite); }
   else dashes(f,1110,282,34,9,kFaint);
   text_c(f,1110,340,"x1000",15,kFaint,3);
-  rpm_pill(f,1110,468,s,L,now_ms);
+  rpm_pill(f,1110,468,s,L,now_ms,set);
   // Centre: gear in a thin 1px bezel. P/R/N shown plainly, no warnings.
   card(f,570,140,300,300,L.flash?kRed:kBorder,L.flash?0.95f:1);
   text_c(f,720,168,"GEAR",18,kMuted,8);
@@ -133,7 +141,7 @@ inline void page_gear(FB&f,const State&s,const Settings&set,const Live&L,
     pill(f,720,428,"NO CAR DATA",15,kAmber,kBorderSoft,1.5f);
   else mdeck_mark(f,709,420,18);
   speed_pill(f,330,468,s,set,L);
-  rpm_pill(f,1110,468,s,L,now_ms); }
+  rpm_pill(f,1110,468,s,L,now_ms,set); }
 
 // ---- page RPM: one big RPM arc, gear + speed pills under it ----
 inline void page_rpm(FB&f,const State&s,const Settings&set,const Live&L,
@@ -153,6 +161,10 @@ inline void page_rpm(FB&f,const State&s,const Settings&set,const Live&L,
   char b[48];
   snprintf(b,sizeof b,"SHIFT AT %d",set.shift_rpm);
   pill(f,720,352,b,15,L.flash?kRed:kFaint,L.flash?kRed:kBorderSoft,2);
+  if(L.single){ char sb2[32];
+    snprintf(sb2,sizeof sb2,"SINGLE DME%s",
+             set.dme_mode==kDmeAuto?" \xC2\xB7 AUTO":"");
+    pill(f,720,418,sb2,15,kMuted,kBorderSoft,1.5f); }
   { char g[8]; gear_text(g,sizeof g,s.gear);
     char gb[24]; snprintf(gb,sizeof gb,"GEAR %s",L.gear_valid?g:"--");
     pill(f,330,468,gb,15,L.gear_valid?kMuted:kAmber,kBorderSoft,1.5f); }
@@ -244,19 +256,38 @@ inline void warm_column(FB&f,float x,const char*title,const Channel&c,
   if(v0&&v1) snprintf(b,sizeof b,"Δ %.0f",fabsf(r0.value-r1.value));
   else snprintf(b,sizeof b,"Δ --");
   pill(f,x+218,424,b,15,kMuted,kBorderSoft,1.5f); }
+// Single-DME warm-up column: one large dial (trans size), ENGINE
+// label, SINGLE DME pill where the twin delta pill sits.
+inline void warm_single_column(FB&f,float x,const char*title,
+                               const Channel&c,const Reading&r,
+                               const Settings&set){
+  card(f,x,104,436,352);
+  text_c(f,x+218,128,title,22,kWhite,5);
+  dial(f,x+218,282,kWarmTransRad,c,r,54);
+  char b[32];
+  snprintf(b,sizeof b,"SINGLE DME%s",
+           set.dme_mode==kDmeAuto?" \xC2\xB7 AUTO":"");
+  pill(f,x+218,424,b,15,kMuted,kBorderSoft,1.5f); }
 inline void page_warm(FB&f,const State&s,const Settings&set,
                       const Live&L,uint64_t now_ms){
-  (void)L;
-  warm_column(f,38,"OIL TEMP",kChannels[1],s.bank[0].ch[1],
-              s.bank[1].ch[1],now_ms);
-  warm_column(f,502,"COOLANT",kChannels[2],s.bank[0].ch[2],
-              s.bank[1].ch[2],now_ms);
+  if(L.single){
+    warm_single_column(f,38,"OIL TEMP",kChannels[1],
+                       s.bank[L.sb].ch[1],set);
+    warm_single_column(f,502,"COOLANT",kChannels[2],
+                       s.bank[L.sb].ch[2],set);
+  } else {
+    warm_column(f,38,"OIL TEMP",kChannels[1],s.bank[0].ch[1],
+                s.bank[1].ch[1],now_ms);
+    warm_column(f,502,"COOLANT",kChannels[2],s.bank[0].ch[2],
+                s.bank[1].ch[2],now_ms); }
   card(f,966,104,436,352);
   text_c(f,1184,128,"TRANS TEMP",22,kWhite,5);
   dial(f,1184,282,kWarmTransRad,kChannels[3],s.trans,54);
   text_c(f,1184,412,"GEARBOX",15,kFaint,2.5f);
+  // Governing temps: colder bank in twin, the single DME in single.
   bool ov[2]={fresh(s.bank[0].ch[1],now_ms),fresh(s.bank[1].ch[1],now_ms)};
   bool cv[2]={fresh(s.bank[0].ch[2],now_ms),fresh(s.bank[1].ch[2],now_ms)};
+  if(L.single){ ov[1-L.sb]=false; cv[1-L.sb]=false; }
   float oil_min=ov[0]&&ov[1]?(s.bank[0].ch[1].value<s.bank[1].ch[1].value
     ?s.bank[0].ch[1].value:s.bank[1].ch[1].value)
     :(ov[0]?s.bank[0].ch[1].value:s.bank[1].ch[1].value);
@@ -366,7 +397,8 @@ inline void render_menu(FB&f,const UiState&u){
          mode_name(u.set.mode),15,kFaint,2.5f);
   rect(f,kMenuPanel.x+28,kMenuPanel.y+62,kMenuPanel.w-56,1,kBorderSoft,0.9f);
   static const char*labels[kMenuRows]=
-    {"SPEED UNITS","SHIFT POINT","SHIFT PAGE","WARM-UP TARGET","DONE"};
+    {"SPEED UNITS","SHIFT POINT","SHIFT PAGE","WARM-UP TARGET",
+     "DME MODE","DONE"};
   for(int i=0;i<kMenuRows;i++){
     Rect r=menu_row_rect(i); bool sel=i==u.sel;
     bool pressed=u.press_x>=0&&rect_hit(menu_row_hit(i),u.press_x,u.press_y);
@@ -374,22 +406,23 @@ inline void render_menu(FB&f,const UiState&u){
     if(sel){ rrect(f,r.x,r.y,r.w,r.h,12,u.editing?kIce:kBorder,0.95f);
       rrect(f,r.x+1,r.y+1,r.w-2,r.h-2,11,kRow,0.96f);
       rect(f,r.x,r.y+10,3,r.h-20,kIceLite,0.95f); }
-    text(f,r.x+22,r.y+16,labels[i],18,sel?kWhite:kMuted,2.5f);
+    text(f,r.x+22,r.y+15,labels[i],18,sel?kWhite:kMuted,2.5f);
     char v[32];
     if(i==0) snprintf(v,sizeof v,"%s",units_name(u.set.units));
     else if(i==1) snprintf(v,sizeof v,"%d rpm",u.set.shift_rpm);
     else if(i==2) snprintf(v,sizeof v,"%s",mode_name(u.set.shift_page));
     else if(i==3) snprintf(v,sizeof v,"%d °C",u.set.warm_target);
+    else if(i==4) snprintf(v,sizeof v,"%s",dme_mode_name(u.set.dme_mode));
     else snprintf(v,sizeof v,"CLOSE");
     Col vc=sel?(u.editing?kIceLite:kWhite):kFaint;
     if(sel&&i<kMenuRows-1){  // chevrons drawn (no < > in font atlas)
       float vw=text_w(v,22,1), cy=r.y+r.h/2;
-      text_r(f,r.x+r.w-48,r.y+14,v,22,vc,1);
+      text_r(f,r.x+r.w-48,r.y+13,v,22,vc,1);
       float lx=r.x+r.w-48-vw-26, rx=r.x+r.w-34;
       line(f,lx+9,cy-8,lx,cy,2.4f,kIceLite); line(f,lx,cy,lx+9,cy+8,2.4f,kIceLite);
       line(f,rx,cy-8,rx+9,cy,2.4f,kIceLite); line(f,rx+9,cy,rx,cy+8,2.4f,kIceLite); }
-    else text_r(f,r.x+r.w-22,r.y+14,v,22,vc,1); }
-  text_c(f,720,kMenuPanel.y+kMenuPanel.h-34,
+    else text_r(f,r.x+r.w-22,r.y+13,v,22,vc,1); }
+  text_c(f,720,kMenuPanel.y+kMenuPanel.h-30,
          u.editing?"WHEEL CHANGE · PUSH DONE · BACK CLOSE"
                   :"WHEEL/SWIPE SCROLL · TAP LEFT/RIGHT · BACK",
          15,kFaint,2.2f); }
@@ -420,6 +453,7 @@ inline void render_shift(FB&f,const State&s,uint64_t now_ms){
   UiState u; render_shift(f,s,now_ms,u); }
 #ifdef MDECK_SIM
 inline State sim_shift(){ State s; s.sim=true;
+  s.dme_presence[0]=s.dme_presence[1]=kDmePresent;
   s.bank[0].rpm.valid=true; s.bank[0].rpm.value=6600;
   s.bank[1].rpm.valid=true; s.bank[1].rpm.value=6560;
   s.speed.valid=true; s.speed.value=104;  // km/h layout

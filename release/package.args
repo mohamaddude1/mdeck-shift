@@ -21,14 +21,16 @@ mode|Menu / page|full|full,gear,rpm,launch,warmup
 --setting
 warm_target|Warm-up target C|90|70,80,90,100,110
 --setting
+dme_mode|DME mode|auto|auto,twin,single
+--setting
 debug_log|Debug log|off|off,on
 --icon
 release/icon.png
 --name
 MDeck Shift
 --property
-Platform|F90/G30 twin-DME, read-only (scaling unconfirmed)
+Platform|F90/G30 single/twin-DME, read-only (scaling unconfirmed)
 --property
-ECUs|12/13 twin DME + 18 EGS (read-only) + car data
+ECUs|12 (+13 twin) DME + 18 EGS (read-only) + car data
 --text
-MDECK SHIFT: SHIFT/LAUNCH/WARM-UP. Twin banks never averaged; scaling and speed unit unconfirmed.
+MDECK SHIFT: SHIFT/LAUNCH/WARM-UP. Single/twin DME auto; banks never averaged; scaling unconfirmed.

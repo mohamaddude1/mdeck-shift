@@ -1,10 +1,10 @@
 # MDeck Shift
 
-Version 0.3.1 · app id `mdeck-shift` · bridge 1.20 ·
+Version 0.3.2 · app id `mdeck-shift` · bridge 1.20 ·
 compat `nbt_6.5_armv7` · licence MPL-2.0 (see `LICENSE`)
 
 MDECK SHIFT is a native QNX app for NBT EVO head units (1440x540)
-for F90/G30-platform twin-DME cars. It is a shift-light dashboard
+for F90/G30-platform single- and twin-DME cars. It is a shift-light dashboard
 with three top-menu sections — **SHIFT | LAUNCH | WARM-UP** — drawn
 in a charcoal telemetry theme (off-white, slate, blue, amber,
 crimson) with an original MDeck mark: three ascending bars and a
@@ -12,7 +12,9 @@ plain MDECK wordmark. No third-party badge artwork is used.
 
 Twin DME banks are always shown separately and **never averaged**:
 the main RPM is the higher bank, and the R/L readout pill keeps both
-banks visible.
+banks visible. On single-DME cars (only 0x12) the app detects the
+missing second DME automatically and switches to a single-dial
+layout (see DME MODE below); values are never averaged there either.
 
 ## Sections
 
@@ -28,11 +30,21 @@ banks visible.
 - **WARM-UP** — oil and coolant twin-bank dials (never averaged,
   delta pill) plus a single transmission dial, polled at 1 Hz; the
   colder oil bank against the warm-up target drives
-  COLD / WARMING / READY.
+  COLD / WARMING / READY. In single-DME layout oil and coolant are
+  single large dials and the one DME governs readiness.
 
 OPTIONS (button, OPTION key, or push) edits speed units (km/h|mph),
-shift point (5000–7500 rpm, step 100), SHIFT page, and warm-up
-target. Settings persist to `settings.txt` in the app-private data
+shift point (5000–7500 rpm, step 100), SHIFT page, warm-up
+target, and DME MODE (AUTO|TWIN|SINGLE, default AUTO). In AUTO a
+0x13 miss (diag timeout/no-route) only counts when 0x12 answered the
+same cycle (diag ok incl. negative response = present); four
+consecutive counted misses declare 0x13 absent and switch SHIFT to
+one large RPM dial and WARM-UP to single oil/coolant dials. Both
+DMEs silent stays unknown and keeps the twin layout; 0x13 answering
+again restores twin immediately. An absent DME2 is skipped and
+reprobed every 5 s; forced SINGLE never reads 0x13, forced TWIN
+always does. LAUNCH is unchanged except its shift-light RPM source
+is the single DME in single layout. Settings persist to `settings.txt` in the app-private data
 folder (`NBT_DATA_DIR`, fsync + tmp/rename); with no data dir the
 defaults apply and nothing is written elsewhere. Touch commits on
 release; every function is also reachable by controller
@@ -53,11 +65,11 @@ Declared in `release/package.args`; diagnostics are **read-only**
 | Capability | Why |
 |---|---|
 | `show`, `controller` (required) | Draw the 1440x540 UI; wheel/push/tilt/OPTION/Back/Menu carry every function. |
-| `diag` (optional), `12:read,13:read,18:read` | Twin DME (0x12 right / 0x13 left) RPM and oil/coolant temperatures; EGS (0x18) transmission temperature. Optional so the app still launches degraded on car data alone. |
+| `diag` (optional), `12:read,13:read,18:read` | DME (0x12 right / 0x13 left, 0x13 absent on single-DME cars) RPM and oil/coolant temperatures; EGS (0x18) transmission temperature. Optional so the app still launches degraded on car data alone. |
 | `car-data` (optional), `--bridge-cds engine.RPMSpeed,engine.temperature,driving.speedActual,driving.gear,driving.mode` | Speed, gear and mode have no diagnostic route here; car-data RPM/temperature are labelled fallbacks only, shown only when no fresh diagnostic bank value exists, never copied into a bank dial. |
 | `touch` (optional) | Top-menu tabs, OPTIONS/EXIT/ARM buttons, taps and swipes. Optional: the manager may launch with no touch grant and the controller fallback carries the app. |
 | `status` (optional) | A ≤24-character status line at most once per second (e.g. `6120 rpm G3`). |
-| `live-settings` (optional) | Phone/Manager mirrors of the OPTIONS rows (`units`, `shift_rpm`, `mode`, `warm_target`) plus `debug_log`. A phone change while running applies on arrival; while closed it applies at startup; declared defaults never clobber saved on-car OPTIONS. |
+| `live-settings` (optional) | Phone/Manager mirrors of the OPTIONS rows (`units`, `shift_rpm`, `mode`, `warm_target`, `dme_mode`) plus `debug_log`. A phone change while running applies on arrival; while closed it applies at startup; declared defaults never clobber saved on-car OPTIONS. |
 
 Native QNX program, not a module/guest: SDK Diag `init()` fails in
 modules. Health check (`NBT_LAUNCH=check`) exits 0 with no
@@ -67,10 +79,11 @@ asserts no `--sim` / `SIM DATA` strings in the payload).
 
 ## Status: proven vs unproven
 
-- RPM display is car-proven on the development car. The 0.3.1
-  public variant changes artwork, packaging and build defaults
-  only, but the resulting binary has not itself been car-tested,
-  signed, or submitted as a community release yet.
+- RPM display is car-proven on the development (twin-DME) car.
+  The 0.3.2 single/twin auto-detection and single layout are
+  host-tested and simulator-rendered only: not yet car-tested on a
+  single-DME car, and this binary has not itself been signed or
+  submitted as a community release yet.
 - **Unconfirmed:** DID scalings (oil/coolant/transmission
   temperatures and warm-up thresholds are candidate decodes), the
   car-data speed unit (labelled km/h; the raw value is logged on
@@ -80,7 +93,7 @@ asserts no `--sim` / `SIM DATA` strings in the payload).
 - Invalid, sentinel or out-of-range readings are rejected and shown
   as `--`, never clamped or averaged into a plausible value.
 
-See `release/notes/0.3.1.md` for what changed in this variant.
+See `release/notes/0.3.2.md` for what changed in this variant.
 
 ## Build
 
@@ -104,7 +117,7 @@ make qnx NBT_SDK_DIR=/path/to/sdk \
 
 `make test` needs only a host C++ compiler and Python 3;
 `make sim` additionally needs Pillow to convert renders to PNG.
-Signing/packaging uses `release/package.args` (version 0.3.1 is
+Signing/packaging uses `release/package.args` (version 0.3.2 is
 passed to the packaging tool at signing time; `kVersion` in
 `src/main.cpp` stamps the log). An unsigned local binary is not a
 signed package.
@@ -112,4 +125,5 @@ signed package.
 Simulator renders (layout only, synthetic data) are in
 `screenshots/`, e.g. `screenshots/shift-sim.png`,
 `screenshots/shift-launch.png`, `screenshots/shift-warmup.png`,
-`screenshots/shift-options.png`.
+`screenshots/shift-options.png`, `screenshots/shift-single.png`,
+`screenshots/shift-single-warmup.png`, `screenshots/shift-options-dme.png`.
