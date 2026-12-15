@@ -1,0 +1,34 @@
+--app
+mdeck-shift
+--compat
+nbt_6.5_armv7
+--bridge
+1.20
+--bridge-uses
+show,controller
+--bridge-optional
+diag,touch,car-data,status,live-settings
+--bridge-diag
+12:read,13:read,18:read
+--bridge-cds
+engine.RPMSpeed,engine.temperature,driving.speedActual,driving.gear,driving.mode
+--setting
+units|Speed units|kmh|kmh,mph
+--setting
+shift_rpm|Shift RPM|6800|6000,6400,6600,6800,7000,7200
+--setting
+mode|Menu / page|full|full,gear,rpm,launch,warmup
+--setting
+warm_target|Warm-up target C|90|70,80,90,100,110
+--setting
+debug_log|Debug log|off|off,on
+--icon
+release/icon.png
+--name
+MDeck Shift
+--property
+Platform|F90/G30 twin-DME, read-only (scaling unconfirmed)
+--property
+ECUs|12/13 twin DME + 18 EGS (read-only) + car data
+--text
+MDECK SHIFT: SHIFT/LAUNCH/WARM-UP. Twin banks never averaged; scaling and speed unit unconfirmed.
