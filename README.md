@@ -1,6 +1,6 @@
 # MDeck Shift
 
-Version 0.3.2 · app id `mdeck-shift` · bridge 1.20 ·
+Version 0.3.3 · app id `mdeck-shift` · bridge 1.20 ·
 compat `nbt_6.5_armv7` · licence MPL-2.0 (see `LICENSE`)
 
 MDECK SHIFT is a native QNX app for NBT EVO head units (1440x540)
@@ -103,7 +103,7 @@ asserts no `--sim` / `SIM DATA` strings in the payload).
 - Invalid, sentinel or out-of-range readings are rejected and shown
   as `--`, never clamped or averaged into a plausible value.
 
-See `release/notes/0.3.2.md` for what changed in this variant.
+See `release/notes/0.3.3.md` for what changed in this variant.
 
 ## Build
 

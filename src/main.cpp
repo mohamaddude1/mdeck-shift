@@ -27,7 +27,7 @@ static nbt::app::Lifecycle* g_lc=NULL;
 // (NBT_DATA_DIR/settings.txt). No data dir -> defaults, nothing written
 // anywhere else. Main thread only (input callbacks + render loop).
 static UiState g_ui; static char g_settings_path[512]="";
-static const char* kVersion="0.3.2";
+static const char* kVersion="0.3.3";
 static bool g_options_saved=false;  // settings.txt existed at load
 // DME mode mirrored for the poll thread (g_ui is main-thread only).
 static volatile int g_dme_mode=kDmeAuto;
@@ -193,15 +193,30 @@ static void on_touch(void*,const nbt::touch::Event&ev){
 static void put(int bank,int ci,Reading r){ pthread_mutex_lock(&g_mu);
   if(ci<0) g_state.bank[bank].rpm=r; else if(ci==99) g_state.trans=r;
   else g_state.bank[bank].ch[ci]=r; pthread_mutex_unlock(&g_mu); }
-static bool rd(nbt::app::Diag&d,uint8_t ecu,uint16_t did,uint8_t*buf,size_t*n){
-  uint8_t nrc=0; *n=0;
-  return d.read(ecu,did,buf,64,n,&nrc)==nbt::app::Diag::kOk && *n>0; }
+// Timed DID read via request(): Diag::read() has NO timeout argument
+// (SDK default 2000 ms), so one silent ECU could stall RPM for
+// seconds. RPM path 300 ms, temps 500 ms; a miss keeps the last good
+// value (freshness grays it after 3 s).
+static nbt::app::Diag::Status rd_t(nbt::app::Diag&d,uint8_t ecu,
+    uint16_t did,uint8_t*buf,size_t*n,unsigned timeout_ms){
+  uint8_t uds[3]={0x22,(uint8_t)(did>>8),(uint8_t)did};
+  uint8_t ans[80]; size_t got=0; *n=0;
+  nbt::app::Diag::Status st=d.request(ecu,uds,3,ans,sizeof ans,&got,
+                                      timeout_ms);
+  if(st!=nbt::app::Diag::kOk) return st;
+  if(got>=3&&ans[0]==0x7F) return nbt::app::Diag::kOk;
+  if(got<3||ans[0]!=0x62||ans[1]!=(uint8_t)(did>>8)||ans[2]!=(uint8_t)did)
+    return nbt::app::Diag::kMalformed;
+  size_t m=got-3; if(m>64)m=64; memcpy(buf,ans+3,m); *n=m;
+  return nbt::app::Diag::kOk; }
+static bool rd(nbt::app::Diag&d,uint8_t ecu,uint16_t did,uint8_t*buf,
+               size_t*n,unsigned timeout_ms=500){
+  return rd_t(d,ecu,did,buf,n,timeout_ms)==nbt::app::Diag::kOk&&*n>0; }
 // Presence probe (RPM DID): diag kOk (even an NRC, size 0) proves the
 // ECU answered; timeout/no-route is a miss; anything else (busy,
 // refused, no channel) is inconclusive. 1 / -1 / 0 for DmeDetector.
 static int probe(nbt::app::Diag&d,uint8_t ecu,uint8_t*buf,size_t*n){
-  uint8_t nrc=0; *n=0;
-  nbt::app::Diag::Status st=d.read(ecu,0x4000,buf,64,n,&nrc);
+  nbt::app::Diag::Status st=rd_t(d,ecu,0x4000,buf,n,300);
   if(st==nbt::app::Diag::kOk) return 1;
   if(st==nbt::app::Diag::kTimeout||st==nbt::app::Diag::kNoRoute)
     return -1;
@@ -218,7 +233,7 @@ static void poll_car_data(nbt::app::CarData&car,uint64_t t){
   for(int i=0;i<5;i++){ char v[201]; uint64_t seq=0;
     if(!car.read(kNames[i],v,sizeof v,&seq)) continue;
     if(seq!=seqs[i]||strcmp(v,last[i])){
-      nbt::app::log_info("car-data %s raw='%s'",kNames[i],v);
+      if(i>=3) nbt::app::log_info("car-data %s raw='%s'",kNames[i],v);
       snprintf(last[i],sizeof last[i],"%s",v); seqs[i]=seq; }
     pthread_mutex_lock(&g_mu);
     switch(i){
@@ -239,26 +254,29 @@ static void* poll_thread(void*){
   g_state.car_data_ok=car_ok; pthread_mutex_unlock(&g_mu);
   nbt::app::log_info("mdeck-shift diag %s car-data %s",
     diag_ok?"ready":"unavailable",car_ok?"ready":"unavailable");
-  uint8_t buf[64]; size_t n=0; uint64_t last_cd=0,last_temp=0;
+  uint8_t buf[64]; size_t n=0; uint64_t last_cd=0;
   DmeDetector det; uint64_t last_probe[2]={0,0};
+  // 0.3.3: warm-up temps were 5 blocking reads in one cycle every
+  // second (RPM froze that cycle, worse on a timeout: Diag::read
+  // default 2000 ms). Now ONE temp read per cycle round-robin, RPM
+  // every cycle, adaptive sleep to ~12 Hz, last-good kept on a miss.
+  int temp_idx=0; uint64_t stat_at=0; int stat_cycles=0;
+  uint64_t stat_cycle_ms=0,stat_max_ms=0;
+  static const int kTemps[][3]={{0,1,0x5822},{1,1,0x5822},
+    {0,2,0x4300},{1,2,0x4300},{0,99,0x6000}};
   while(g_run){ uint64_t t=nbt::app::monotonic_ms();
-    if(diag_ok){
-      // Probe both DMEs first (RPM DID): presence feeds the
-      // single/twin layout. A miss only counts when the other DME
-      // answered this same cycle; both silent stays unknown (twin).
-      // A proven-absent DME is skipped and reprobed every
-      // kDmeReprobeMs; forced Single skips DME2 entirely, forced
-      // Twin probes always. Answering again = present immediately.
-      int res[2]={0,0}; bool probed[2]={false,false};
-      Reading rpmr[2];
+    bool skip_bank[2]={false,false}; int res[2]={0,0};
+    if(diag_ok){ bool probed[2]={false,false};
       for(int b=0;b<2;b++){
-        if(g_dme_mode==kDmeSingle&&b==1) continue;
+        if(g_dme_mode==kDmeSingle&&b==1){ skip_bank[b]=true; continue; }
         if(det.presence[b]==kDmeAbsent&&g_dme_mode!=kDmeTwin&&
-           t-last_probe[b]<kDmeReprobeMs) continue;
+           t-last_probe[b]<kDmeReprobeMs){ skip_bank[b]=true; continue; }
         last_probe[b]=t; probed[b]=true;
         res[b]=probe(diag,bank_ecu(b),buf,&n);
-        rpmr[b].at_ms=t;
-        if(res[b]>0&&n>0) rpmr[b]=dec_rpm_4000(buf,n,t); }
+        if(res[b]>0&&n>0)
+          put(b,-1,dec_rpm_4000(buf,n,nbt::app::monotonic_ms()));
+        // miss: keep last RPM; freshness + detector handle it
+      }
       for(int b=0;b<2;b++) if(probed[b]){
         bool other=probed[1-b]&&res[1-b]>0;
         if(det.feed(b,res[b],other))
@@ -270,30 +288,35 @@ static void* poll_thread(void*){
       g_state.dme_presence[0]=det.presence[0];
       g_state.dme_presence[1]=det.presence[1];
       pthread_mutex_unlock(&g_mu);
-      for(int b=0;b<2;b++){
-        // Skipped (absent/forced-single) bank invalidated so no
-        // stale value can leak into the layout; never averaged.
-        if(probed[b]) put(b,-1,rpmr[b]);
-        else { Reading inv; inv.at_ms=t; put(b,-1,inv); } } }
-    if(diag_ok&&t-last_temp>=1000){ last_temp=t;
-      // Warm-up temps at 1 Hz (slow values; RPM stays every loop):
-      // oil 5822 + coolant 4300 per bank (never averaged), trans
-      // EGS 0x18 DID 6000. Failed reads invalidate -> "--". An
-      // absent/forced-single DME2 is not read at all.
-      for(int b=0;b<2;b++){ uint8_t ecu=bank_ecu(b); Reading inv;
-        inv.at_ms=t;
-        bool skip=(g_dme_mode==kDmeSingle&&b==1)||
-                  (det.presence[b]==kDmeAbsent&&g_dme_mode!=kDmeTwin);
-        if(skip){ put(b,1,inv); put(b,2,inv); continue; }
-        if(rd(diag,ecu,0x5822,buf,&n)) put(b,1,dec_oil_temp(buf,n,t));
-        else put(b,1,inv);
-        if(rd(diag,ecu,0x4300,buf,&n)) put(b,2,dec_coolant(buf,n,t));
-        else put(b,2,inv); }
-      { Reading inv; inv.at_ms=t;
-        if(rd(diag,0x18,0x6000,buf,&n)) put(0,99,dec_trans_temp(buf,n,t));
-        else put(0,99,inv); } }
-    if(car_ok&&t-last_cd>=200){ last_cd=t; poll_car_data(car,t); }
-    usleep(120000); }
+      for(int b=0;b<2;b++)
+        if(skip_bank[b]&&(det.presence[b]==kDmeAbsent||
+                          g_dme_mode==kDmeSingle)){
+          Reading inv; inv.at_ms=t; put(b,-1,inv);
+          put(b,1,inv); put(b,2,inv); }
+      // ONE warm-up temp per cycle.
+      { const int*tp=kTemps[temp_idx%5]; temp_idx++;
+        int b=tp[0],ci=tp[1]; uint16_t did=(uint16_t)tp[2];
+        if(ci==99||(!skip_bank[b]&&res[b]>0)){
+          uint8_t ecu=ci==99?0x18:bank_ecu(b);
+          if(rd(diag,ecu,did,buf,&n,500)){
+            uint64_t done=nbt::app::monotonic_ms();
+            Reading r=ci==99?dec_trans_temp(buf,n,done):
+                      ci==1?dec_oil_temp(buf,n,done):
+                            dec_coolant(buf,n,done);
+            if(r.valid) put(b,ci,r); } } } }
+    if(car_ok&&t-last_cd>=100){ last_cd=t; poll_car_data(car,t); }
+    uint64_t elapsed=nbt::app::monotonic_ms()-t;
+    stat_cycles++; stat_cycle_ms+=elapsed;
+    if(elapsed>stat_max_ms) stat_max_ms=elapsed;
+    if(t-stat_at>=5000&&stat_cycles>0){ stat_at=t;
+      nbt::app::log_info("poll: %d cycles/5s avg %llums max %llums "
+        "(rpm every cycle)",stat_cycles,
+        (unsigned long long)(stat_cycle_ms/stat_cycles),
+        (unsigned long long)stat_max_ms);
+      stat_cycles=0; stat_cycle_ms=0; stat_max_ms=0; }
+    if(diag_ok&&res[0]<=0&&res[1]<=0&&g_dme_mode!=kDmeSingle)
+      usleep(500000);  // both DMEs silent: back off
+    else if(elapsed<80) usleep((useconds_t)(80-elapsed)*1000); }
   diag.cancel(); return NULL; }
 static const char* kVS="attribute vec2 p;varying vec2 v;void main(){v=p*0.5+0.5;gl_Position=vec4(p,0.,1.);}";
 static const char* kFS="precision mediump float;varying vec2 v;uniform sampler2D t;"
@@ -396,6 +419,6 @@ int main(int argc,char**argv){
     bool changed=false; lc.tick(now,status,&changed);
     if(changed){ nbt::app::log_info("live-settings changed");
       apply_live_settings(lc,false); }
-    usleep(33000); }
+    usleep(40000); }  // ~25fps
   g_run=false; if(have_th) pthread_join(th,NULL);
   video.shutdown(); lc.close_fds(); return 0; }
