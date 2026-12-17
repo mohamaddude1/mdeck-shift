@@ -27,7 +27,7 @@ static nbt::app::Lifecycle* g_lc=NULL;
 // (NBT_DATA_DIR/settings.txt). No data dir -> defaults, nothing written
 // anywhere else. Main thread only (input callbacks + render loop).
 static UiState g_ui; static char g_settings_path[512]="";
-static const char* kVersion="0.3.6";
+static const char* kVersion="0.3.7";
 static bool g_options_saved=false;  // settings.txt existed at load
 // DME mode mirrored for the poll thread (g_ui is main-thread only).
 static volatile int g_dme_mode=kDmeAuto;
@@ -478,8 +478,11 @@ int main(int argc,char**argv){
     nbt::app::log_info("touch unavailable: touch_fd=-1 caps=%s "
       "(optional grant missing; controller fallback active)",
       lc.bridge_caps());
+  ShiftSmooth smooth; uint64_t frame_stat_at=0; int frame_count=0;
+  uint64_t frame_ms_sum=0;
   while(!lc.stopping()){
-    uint64_t now=nbt::app::monotonic_ms();
+    uint64_t frame_start=nbt::app::monotonic_ms();
+    uint64_t now=frame_start;
     nbt::app::HostEvent ev; while(video.poll_event(&ev)){
       bool was_open=g_ui.menu_open;
       if(ev.type==nbt::app::HostEvent::kClose) lc.request_stop();
@@ -504,7 +507,8 @@ int main(int argc,char**argv){
                    snap.speed.value,now)){
       nbt::app::log_info("launch: new best saved");
       save_settings(false); }
-    render_shift(fb,snap,now,g_ui);
+    { State disp=g_ui.menu_open?snap:smooth.apply(snap,now);
+      render_shift(fb,disp,now,g_ui,&snap); }
     glViewport(0,0,video.window_width(),video.window_height());
     glTexImage2D(GL_TEXTURE_2D,0,GL_RGB,FB::W,FB::H,0,GL_RGB,GL_UNSIGNED_BYTE,fb.px);
     float quad[]={-1,-1,1,-1,-1,1,1,1};
@@ -524,7 +528,15 @@ int main(int argc,char**argv){
     bool changed=false; lc.tick(now,status,&changed);
     if(changed){ nbt::app::log_info("live-settings changed");
       apply_live_settings(lc,false); }
-    usleep(40000); }  // ~25fps
+    // 60 fps deadline pacing: sleep only the frame remainder
+    // (was fixed 40 ms after render -- choppy dials).
+    { uint64_t el=nbt::app::monotonic_ms()-frame_start;
+      frame_count++; frame_ms_sum+=el;
+      if(frame_start-frame_stat_at>=5000&&frame_count>0){
+        nbt::app::log_info("frame: %d frames/5s avg %llums (60fps target)",
+          frame_count,(unsigned long long)(frame_ms_sum/frame_count));
+        frame_stat_at=frame_start; frame_count=0; frame_ms_sum=0; }
+      if(el<16) usleep((useconds_t)(16-el)*1000); } }
   g_run=false; if(have_th) pthread_join(th,NULL);
   if(have_cd) pthread_join(cdth,NULL);
   video.shutdown(); lc.close_fds(); return 0; }

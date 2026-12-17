@@ -2,7 +2,7 @@
 // core.hpp/render.hpp are identical shared copies and stay untouched).
 // Pure logic, no SDK/file IO: main.cpp persists serialize_settings() to
 // <NBT_DATA_DIR>/settings.txt (the app-private folder) and loads it back
-// through parse_settings(). Speed raw is assumed km/h (unit unconfirmed,
+// through parse_settings(). Speed raw is km/h (confirmed by Moe 2026-12-17,
 // raw logged in main); mph is a display conversion of that raw value.
 #pragma once
 #include <stdint.h>
@@ -201,7 +201,7 @@ inline void format_status(char*out,size_t n,bool rpm_valid,float rpm,
 // interpolated to the 0 crossing between samples; each split time is
 // the interpolated threshold crossing, so coarse integer car-data
 // speed samples do not quantise the result to the sample period.
-// Speed raw is assumed km/h (unit unconfirmed, raw logged in main):
+// Speed raw is km/h (confirmed by Moe 2026-12-17):
 // splits are labelled km/h and are only as true as that assumption.
 enum LaunchPhase { kLaunchIdle=0, kLaunchReady, kLaunchRunning,
                    kLaunchDone };

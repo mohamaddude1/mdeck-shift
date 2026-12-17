@@ -41,8 +41,32 @@ inline void shift_strip(FB&f,float hi,bool rpm_valid,int shift_rpm,
     if(on) rrect(f,x-3,69,60,16,8,c,0.20f);
     rrect(f,x,72,54,10,5,on?c:kBorder,on?1:0.95f);
     if(!on) rrect(f,x+1,73,52,8,4,kFace,0.9f); } }
+
+// Display smoothing state (main thread only). apply() returns the
+// State to draw; render_shift also takes the raw State so shift
+// lamps/flash react the sample RPM crosses, never the smoothed dial.
+struct ShiftSmooth {
+  CritDamp bank_rpm[2], cd_rpm, speed, oil[2], coolant[2], trans;
+  State apply(const State&raw,uint64_t now){
+    State d=raw;
+    for(int b=0;b<2;b++){
+      d.bank[b].rpm=smooth_reading(bank_rpm[b],raw.bank[b].rpm,
+                                   fresh(raw.bank[b].rpm,now),now,70);
+      d.bank[b].ch[1]=smooth_reading(oil[b],raw.bank[b].ch[1],
+                                     fresh_slow(raw.bank[b].ch[1],now),
+                                     now,300);
+      d.bank[b].ch[2]=smooth_reading(coolant[b],raw.bank[b].ch[2],
+                                     fresh_slow(raw.bank[b].ch[2],now),
+                                     now,300); }
+    d.cd_rpm=smooth_reading(cd_rpm,raw.cd_rpm,
+                            fresh_window(raw.cd_rpm,now,500),now,70);
+    d.speed=smooth_reading(speed,raw.speed,fresh(raw.speed,now),now,90);
+    d.trans=smooth_reading(trans,raw.trans,fresh_slow(raw.trans,now),
+                           now,300);
+    return d; } };
+
 // Shared live values for every page.
-struct Live { float rr,lr,hi; bool rpm_valid,rpm_cd,flash,spd_valid,gear_valid;
+struct Live { float rr,lr,hi,hi_raw; bool rpm_valid,rpm_cd,flash,spd_valid,gear_valid;
   bool single; int sb; };  // single-DME layout + the DME it shows
 inline Live live_of(const State&s,const Settings&set,uint64_t now_ms){
   Live L; L.rr=fresh(s.bank[0].rpm,now_ms)?s.bank[0].rpm.value:0;
@@ -53,8 +77,8 @@ inline Live live_of(const State&s,const Settings&set,uint64_t now_ms){
   L.hi=0; L.rpm_cd=false;
   L.rpm_valid=effective_rpm_fast(s,now_ms,&L.hi,&L.rpm_cd,
                                  L.single?L.sb:-1);
-  float fr=L.hi, fl=L.hi;
-  L.flash=L.rpm_valid&&shift_flash(fr,fl,(float)set.shift_rpm,now_ms);
+  L.hi_raw=L.hi;
+  L.flash=L.rpm_valid&&shift_flash(L.hi,L.hi,(float)set.shift_rpm,now_ms);
   L.spd_valid=fresh(s.speed,now_ms);
   L.gear_valid=fresh_gear(s.gear,now_ms); return L; }
 inline void rpm_pill(FB&f,float cx,float cy,const State&s,const Live&L,
@@ -85,7 +109,7 @@ inline void speed_pill(FB&f,float cx,float cy,const State&s,
 inline void page_full(FB&f,const State&s,const Settings&set,const Live&L,
                       uint64_t now_ms){
   // Left: speed from iDrive car data driving.speedActual, shown in the
-  // chosen unit (raw assumed km/h, unit unconfirmed, raw logged in main).
+  // chosen unit (km/h confirmed by Moe 2026-12-17).
   static const char*kmh_nums[]={"0","50","100","150","200"};
   static const char*mph_nums[]={"0","40","80","120","160"};
   float disp=display_speed(s.speed.value,set.units);
@@ -101,11 +125,11 @@ inline void page_full(FB&f,const State&s,const Settings&set,const Live&L,
 #ifdef MDECK_SIM
   else if(s.sim) pill(f,330,468,"SIM LAYOUT",15,kFaint,kBorderSoft,1.5f);
 #endif
-  else pill(f,330,468,"CAR DATA · UNIT UNCONFIRMED",15,kFaint,kBorderSoft,1.5f);
+  else pill(f,330,468,"CAR DATA · KM/H",15,kFaint,kBorderSoft,1.5f);
   // Right: RPM (higher bank); amber zone tracks the shift point
   // (shift-300 .. shift+400, crimson above; 6500-7200 at the default).
   static const char*rpm_nums[]={"0","4","8"};
-  Col rc=L.hi>=set.shift_rpm?kRed:kIceLite;  // amber is tick zone only
+  Col rc=L.hi_raw>=set.shift_rpm?kRed:kIceLite;  // amber is tick zone only
   // Single-DME: one large RPM dial (184, clear of the gear card).
   float rrad=L.single?kRpmArcRad:kFullArcRad;
   open_arc(f,1110,302,rrad,L.rpm_valid?L.hi/8000.0f:0,L.rpm_valid,rc,20,
@@ -149,7 +173,7 @@ inline void page_gear(FB&f,const State&s,const Settings&set,const Live&L,
 inline void page_rpm(FB&f,const State&s,const Settings&set,const Live&L,
                      uint64_t now_ms){
   static const char*rpm_nums[]={"0","2","4","6","8"};
-  Col rc=L.hi>=set.shift_rpm?kRed:kIceLite;
+  Col rc=L.hi_raw>=set.shift_rpm?kRed:kIceLite;
   open_arc(f,720,290,kRpmArcRad,L.rpm_valid?L.hi/8000.0f:0,L.rpm_valid,rc,40,
            rpm_nums,5);
   { const float a0=2.356f,span=4.712f;
@@ -175,7 +199,7 @@ inline void page_rpm(FB&f,const State&s,const Settings&set,const Live&L,
 // ---- page LAUNCH: sprint timer, splits + records (MLaunch merge) ----
 // Timer card left, splits card right, dashboard cards like Gauges.
 // Push or tap ARM at a standstill; clock/splits from car-data speed
-// (assumed km/h, labelled). No park warning: standstill is the gate.
+// (km/h; still an estimate, not GPS). No park warning: standstill is the gate.
 inline void fmt_time(char*buf,size_t n,int ms){
   if(ms<=0) snprintf(buf,n,"--.--");
   else snprintf(buf,n,"%d.%02d",ms/1000,(ms%1000)/10); }
@@ -432,11 +456,17 @@ inline void render_menu(FB&f,const UiState&u){
          15,kFaint,2.2f); }
 
 inline void render_shift(FB&f,const State&s,uint64_t now_ms,
-                         const UiState&u){
+                         const UiState&u,const State*raw=NULL){
   header(f,"",s,kExitBtn.x-12);  // MDECK wordmark; tabs name the section
   top_menu(f,u);
   Live L=live_of(s,u.set,now_ms);
-  shift_strip(f,L.hi,L.rpm_valid,u.set.shift_rpm,L.flash);
+  if(raw){  // lamps/flash from RAW rpm: immediate at the shift point,
+            // even while the blue arc is still easing up to it
+    float rh=0; bool cd=false;
+    if(effective_rpm_fast(*raw,now_ms,&rh,&cd,L.single?L.sb:-1)){
+      L.hi_raw=rh;
+      L.flash=shift_flash(rh,rh,(float)u.set.shift_rpm,now_ms); } }
+  shift_strip(f,L.hi_raw,L.rpm_valid,u.set.shift_rpm,L.flash);
   if(u.set.mode==kPageGear) page_gear(f,s,u.set,L,now_ms);
   else if(u.set.mode==kPageRpm) page_rpm(f,s,u.set,L,now_ms);
   else if(u.set.mode==kPageLaunch) page_launch(f,s,u.set,L,now_ms,u);
