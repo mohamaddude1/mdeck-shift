@@ -27,7 +27,7 @@ static nbt::app::Lifecycle* g_lc=NULL;
 // (NBT_DATA_DIR/settings.txt). No data dir -> defaults, nothing written
 // anywhere else. Main thread only (input callbacks + render loop).
 static UiState g_ui; static char g_settings_path[512]="";
-static const char* kVersion="0.3.3";
+static const char* kVersion="0.3.4";
 static bool g_options_saved=false;  // settings.txt existed at load
 // DME mode mirrored for the poll thread (g_ui is main-thread only).
 static volatile int g_dme_mode=kDmeAuto;

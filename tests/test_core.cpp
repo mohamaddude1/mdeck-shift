@@ -22,7 +22,12 @@ int main(){
   uint8_t timn[]={0xFF,0x9C}; CK(near(dec_timing(timn,2,1).value,-10.0f));
   uint8_t lam[]={0x0D,0xC0}; CK(near(dec_lambda(lam,2,1).value,0.859f));
   uint8_t blk[32]={0}; blk[6]=0x19; blk[7]=0x10;
-  CK(near(dec_rpm_4000(blk,32,1).value,6416)); CK(!dec_rpm_4000(blk,16,1).valid);
+  CK(near(dec_rpm_4000(blk,32,1).value,3208));  // raw 6416 = 3208 rpm (u16/2)
+  CK(!dec_rpm_4000(blk,16,1).valid);
+  blk[6]=0x05; blk[7]=0x61;  // raw 1377: Moe idle 2026-12-17
+  CK(near(dec_rpm_4000(blk,32,1).value,688.5f));
+  blk[6]=0x38; blk[7]=0x40;  // raw 14400 = 7200 rpm, must stay valid
+  CK(near(dec_rpm_4000(blk,32,1).value,7200));
   CK(bank_ecu(0)==0x12&&bank_ecu(1)==0x13);
   State s=sim_shift(); CK(s.bank[0].ch[0].value!=s.bank[1].ch[0].value || s.bank[0].rpm.value!=s.bank[1].rpm.value);
   Reading hot; hot.valid=true; hot.value=150; CK(zone_of(kChannels[1],hot)==kDanger);
