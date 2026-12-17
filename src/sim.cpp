@@ -101,4 +101,8 @@ int main(int argc,char**argv){ const char*out=argc>1?argv[1]:"."; char p[512];
   s=sim_shift(); u=UiState(); u.menu_open=true; u.sel=4; u.editing=true;
   render_shift(fb,s,0,u);
   snprintf(p,sizeof p,"%s/shift-options-dme.ppm",out); write_ppm(p);
+  // Controller top-menu focus on LAUNCH tab (tilt up + rotate).
+  s=sim_shift(); u=UiState(); ui_top_open(u); ui_top_move(u,1);
+  render_shift(fb,s,0,u);
+  snprintf(p,sizeof p,"%s/shift-topfocus.ppm",out); write_ppm(p);
   return 0; }

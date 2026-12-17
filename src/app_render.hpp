@@ -51,17 +51,19 @@ inline Live live_of(const State&s,const Settings&set,uint64_t now_ms){
   // Twin: higher bank, never averaged. Single: that DME only.
   // Car-data RPM fallback only when no shown bank is fresh/valid.
   L.hi=0; L.rpm_cd=false;
-  L.rpm_valid=effective_rpm(s,now_ms,&L.hi,&L.rpm_cd,
-                            L.single?L.sb:-1);
-  float fr=L.rpm_cd?L.hi:(L.single?(L.sb?L.lr:L.rr):L.rr);
-  float fl=L.rpm_cd?L.hi:(L.single?(L.sb?L.lr:L.rr):L.lr);
+  L.rpm_valid=effective_rpm_fast(s,now_ms,&L.hi,&L.rpm_cd,
+                                 L.single?L.sb:-1);
+  float fr=L.hi, fl=L.hi;
   L.flash=L.rpm_valid&&shift_flash(fr,fl,(float)set.shift_rpm,now_ms);
   L.spd_valid=fresh(s.speed,now_ms);
   L.gear_valid=fresh_gear(s.gear,now_ms); return L; }
 inline void rpm_pill(FB&f,float cx,float cy,const State&s,const Live&L,
                      uint64_t now_ms,const Settings&set){
   char b[48];  // twin banks stay visible, never merged
-  if(L.rpm_cd) snprintf(b,sizeof b,"CAR DATA RPM %.0f",L.hi);
+  bool diag_banks=fresh(s.bank[0].rpm,now_ms)||
+                  fresh(s.bank[1].rpm,now_ms);
+  if(L.rpm_cd&&!diag_banks)
+    snprintf(b,sizeof b,"CAR DATA RPM %.0f",L.hi);
   else if(L.single) snprintf(b,sizeof b,"SINGLE DME%s",
     set.dme_mode==kDmeAuto?" \xC2\xB7 AUTO":"");
   else { char rb[12],lb[12];
@@ -70,7 +72,7 @@ inline void rpm_pill(FB&f,float cx,float cy,const State&s,const Live&L,
     if(fresh(s.bank[1].rpm,now_ms))snprintf(lb,sizeof lb,"%.0f",L.lr);
     else snprintf(lb,sizeof lb,"--");
     snprintf(b,sizeof b,"R %s · L %s",rb,lb); }
-  pill(f,cx,cy,b,15,L.rpm_cd?kAmber:kMuted,kBorderSoft,1.5f); }
+  pill(f,cx,cy,b,15,(L.rpm_cd&&!diag_banks)?kAmber:kMuted,kBorderSoft,1.5f); }
 inline void speed_pill(FB&f,float cx,float cy,const State&s,
                        const Settings&set,const Live&L){
   char b[48];
@@ -330,9 +332,11 @@ inline void top_menu(FB&f,const UiState&u){
     if(on){ rrect(f,r.x,r.y,r.w,r.h,18,kIceLite,0.35f);
             rrect(f,r.x+1,r.y+1,r.w-2,r.h-2,17,kIce,0.96f); }
     else if(pressed) rrect(f,r.x,r.y,r.w,r.h,18,kRow,0.9f);
+    if(u.top_focus&&i==u.top_sel)
+      rrect_stroke(f,r.x-3,r.y-3,r.w+6,r.h+6,20,3,kIceLite,0.98f);
     if(i) rect(f,r.x-4,r.y+8,1,r.h-16,kBorderSoft,0.9f);
     text_c(f,r.x+r.w/2,r.y+9,section_name(i),18,
-           on||pressed?kWhite:kMuted,3); } }
+           on||pressed||(u.top_focus&&i==u.top_sel)?kWhite:kMuted,3); } }
 
 // OPTIONS button, bottom-right on every page (hit area kOptionsHit is
 // larger than the drawn pill; finger-down inside it lights the pill).
@@ -443,8 +447,13 @@ inline void render_shift(FB&f,const State&s,uint64_t now_ms,
     rrect_stroke(f,6,6,FB::W-12,FB::H-12,24,4,kRed,0.95f); }
   // Footer dots are SHIFT sub-pages only; LAUNCH/WARM-UP are top-menu
   // sections, not scroll pages, so they get a tilt hint instead.
-  if(u.set.mode<kShiftPageCount) footer(f,u.set.mode,kShiftPageCount);
-  else text_c(f,720,515,"TILT SWITCHES MENU",15,kFaint,2.5f);
+  if(u.top_focus)
+    text_c(f,720,515,"ROTATE SELECT  PUSH GO  TILT DOWN BACK",
+           15,kIceLite,2.5f);
+  else if(u.set.mode<kShiftPageCount){
+    footer(f,u.set.mode,kShiftPageCount);
+    text(f,38,512,"TILT UP: TOP MENU",15,kFaint,2); }
+  else text_c(f,720,515,"TILT UP: TOP MENU",15,kFaint,2.5f);
   options_button(f,u);
   if(u.menu_open) render_menu(f,u);
   exit_button(f,u);        // over the menu dim: always visible

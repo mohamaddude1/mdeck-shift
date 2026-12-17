@@ -285,9 +285,10 @@ enum ToastKind { kToastNone=0, kToastSaved, kToastNotSaved };
 struct UiState {
   Settings set; LaunchState launch;
   bool menu_open; bool editing; int sel;
+  bool top_focus; int top_sel;  // controller focus on SHIFT|LAUNCH|WARM-UP
   int press_x, press_y;  // finger currently down (-1 = none), for render
   int toast_kind; uint64_t toast_until_ms;  // settings-saved feedback
-  UiState():menu_open(false),editing(false),sel(0),press_x(-1),press_y(-1),
+  UiState():menu_open(false),editing(false),sel(0),top_focus(false),top_sel(0),press_x(-1),press_y(-1),
             toast_kind(kToastNone),toast_until_ms(0){}
 };
 // Saved-feedback toast: shown on a settings change and again when the
@@ -301,11 +302,30 @@ enum UiAction { kUiNone=0, kUiChanged, kUiCloseMenu, kUiExitApp,
 // Switch top-menu section (tab tap / tilt). SHIFT restores the last
 // SHIFT sub-page. Returns true on a real change (persist).
 inline bool ui_set_section(UiState&u,int section){
+  u.top_focus=false;
   if(section<0||section>=kSectionCount) return false;
   int target=section==kSectionLaunch?kPageLaunch:
              section==kSectionWarmUp?kPageWarm:u.set.shift_page;
   if(target==u.set.mode) return false;
   u.set.mode=target; return true; }
+// Controller top-menu focus: tilt up focuses the
+// SHIFT|LAUNCH|WARM-UP tabs, rotate/tilt L-R selects, push
+// activates, tilt down/Back returns to the page body (never exits).
+inline void ui_top_open(UiState&u){
+  u.top_focus=true; u.top_sel=section_of_mode(u.set.mode); }
+inline void ui_top_move(UiState&u,int detents){
+  if(!u.top_focus) return;
+  int s=u.top_sel+detents;
+  if(s<0)s=0; if(s>=kSectionCount)s=kSectionCount-1;  // clamp, tab style
+  u.top_sel=s; }
+// Diag poll interval by page (page-poll build): WARM-UP shows diag
+// temps -> back-to-back; FULL/GEAR show R/L diag RPM pill -> 2 Hz;
+// RPM/LAUNCH/menu show only car-data values -> 1 Hz presence/fallback.
+inline int shift_diag_interval_ms(int mode,bool menu_open){
+  if(menu_open) return 1000;
+  if(mode==kPageWarm) return 0;
+  if(mode==kPageFull||mode==kPageGear) return 500;
+  return 1000; }
 // Adjust one setting by dir (+1/-1); returns true only on a real change
 // (so spinning against a clamp does not rewrite settings.txt). Shift
 // point clamps (no wrap, so a long spin cannot jump 7500 -> 5000);
@@ -338,6 +358,7 @@ inline bool adjust_setting(Settings&s,int row,int dir){
 // rows, or adjust the value while editing. True = settings changed.
 inline bool ui_wheel(UiState&u,int detents){
   if(detents==0) return false;
+  if(u.top_focus&&!u.menu_open){ ui_top_move(u,detents); return false; }
   if(!u.menu_open&&u.set.mode>=kShiftPageCount) return false;
   int dir=detents>0?1:-1, steps=detents>0?detents:-detents;
   if(steps>24) steps=24;  // one flick cannot spin the shift point away
@@ -352,6 +373,9 @@ inline bool ui_wheel(UiState&u,int detents){
 // open the menu there). On a value row -> start/stop editing; on
 // Done -> close. Returns kUiChanged when a value edit was confirmed.
 inline UiAction ui_push(UiState&u){
+  if(u.top_focus&&!u.menu_open){
+    int sel=u.top_sel; u.top_focus=false;
+    return ui_set_section(u,sel)?kUiChanged:kUiNone; }
   if(!u.menu_open&&u.set.mode==kPageLaunch){
     launch_toggle(u.launch); return kUiLaunchToggle; }
   if(!u.menu_open){ u.menu_open=true; u.editing=false; u.sel=0;
@@ -364,15 +388,18 @@ inline UiAction ui_push(UiState&u){
 // main screen -> exit app. Menu key / EXIT button exit from anywhere
 // (handled in main, unchanged).
 inline UiAction ui_back(UiState&u){
+  if(u.top_focus&&!u.menu_open){ u.top_focus=false; return kUiNone; }
   if(u.menu_open&&u.editing){ u.editing=false; return kUiChanged; }
   if(u.menu_open){ u.menu_open=false; return kUiCloseMenu; }
   return kUiExitApp; }
 inline void ui_option_key(UiState&u){  // OPTION key toggles the menu
+  u.top_focus=false;
   u.menu_open=!u.menu_open; u.editing=false; if(u.menu_open)u.sel=0; }
 // Tilt left/right: adjust selected value in menu; on the main screen
 // switch the top menu SHIFT | LAUNCH | WARM-UP (clamped at the ends,
 // like a tab bar -- not a scroll page).
 inline bool ui_tilt(UiState&u,int dir){
+  if(u.top_focus&&!u.menu_open){ ui_top_move(u,dir); return false; }
   if(u.menu_open&&u.sel<kMenuRows-1)
     return adjust_setting(u.set,u.sel,dir);
   if(!u.menu_open)
@@ -415,8 +442,8 @@ inline int swipe_steps(int dist,int per){
 
 struct Rect { int x,y,w,h; };
 // Drawn OPTIONS pill, bottom-right (right edge on the 38px margin).
-// Wide enough for the MDeck bars (14px tall = 17px wide) + gap + the
-// full OPTIONS word; the mark must not cover the O.
+// Wide enough for the ///M logo (14px tall = 39px wide) + gap + the
+// full OPTIONS word with even padding; the logo must not cover the O.
 static const Rect kOptionsBtn={1222,458,180,42};
 // Hit area is deliberately larger than the pill (finger, not cursor):
 // padded into the empty footer corner, clear of the RPM pill.
@@ -427,8 +454,8 @@ static const Rect kOptionsHit={1210,442,204,86};
 // button padded for a finger, still inside the header band.
 static const Rect kExitBtn={1298,10,104,30};
 static const Rect kExitHit={1286,0,128,52};
-// Top menu tabs, centred in the header between the MDECK wordmark
-// (ends before x=220) and the status pill (starts >=1139 for CAR DATA).
+// Top menu tabs, centred in the header between the exact ///M logo
+// (ends x=111) and the status pill (starts >=1139 even for CAR DATA).
 // Drawn 220x36 at y=7 inside a 692x40 container; hit fills the 52px
 // header band so a finger cannot miss vertically.
 inline bool rect_hit(const Rect&r,int x,int y);  // defined below
@@ -465,6 +492,7 @@ inline int menu_row_at(int x,int y){
 // elsewhere = next; LAUNCH/WARM-UP body taps never page-switch.
 // Returns true when settings changed (persist).
 inline bool ui_touch_main(UiState&u,int x,int y){
+  u.top_focus=false;
   int tab=top_tab_at(x,y);
   if(tab>=0) return ui_set_section(u,tab);
   if(rect_hit(kOptionsHit,x,y)){ u.menu_open=true; u.editing=false;

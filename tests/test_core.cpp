@@ -152,7 +152,7 @@ int main(){
     CK(top_tab_at(kTopTab[0].x+10,25)==kSectionShift);
     CK(top_tab_at(kTopTab[1].x+110,25)==kSectionLaunch);
     CK(top_tab_at(kTopTab[2].x+210,51)==kSectionWarmUp);
-    CK(top_tab_at(200,25)==-1);                 // wordmark side: no tab
+    CK(top_tab_at(200,25)==-1);                 // logo side: no tab
     CK(top_tab_at(720,80)==-1);                 // below header: no tab
     CK(kTopTab[2].x+kTopTab[2].w<1139);         // clear of status pill
     CK(ui_touch_main(u,kTopTab[1].x+110,25)&&u.set.mode==kPageLaunch);
@@ -212,10 +212,10 @@ int main(){
   CK(!rect_hit(kExitHit,kExitHit.x-1,25));       // status-pill side
   CK(!rect_hit(kExitHit,1400,kExitHit.y+kExitHit.h));  // below header
   CK(!rect_hit(kExitHit,1439,0));                // old invisible corner
-  // OPTIONS pill fits mark + word: 14px MDeck bars are 17px wide at
-  // +33, word starts +62 (clear of the mark, O never covered).
+  // OPTIONS pill fits logo + word: 14px logo is 39px wide at +26,
+  // word starts +76 (11px clear of the logo, O never covered).
   CK(kOptionsBtn.x+kOptionsBtn.w==1402);
-  CK(33+14*6/5<62);
+  CK(26+14*224/80<76);
   CK(rect_hit(kOptionsHit,kOptionsBtn.x,kOptionsBtn.y));
   CK(rect_hit(kOptionsHit,kOptionsBtn.x+kOptionsBtn.w-1,
               kOptionsBtn.y+kOptionsBtn.h-1));
@@ -359,7 +359,7 @@ int main(){
   CK(warm_status(true,104,true,96,90)==kWarmReady);
   CK(warm_status(true,104,true,60,90)==kWarmWarming);  // coolant lags
   CK(warm_status(true,104,false,0,90)==kWarmReady);
-  // Dial geometry (enlarged/thickened): bigger arcs/dials, and
+  // Dial geometry (Moe: enlarge + thicken): bigger arcs/dials, and
   // they still fit their cards/screen with the gear card clear.
   CK(kFullArcRad>=158&&kRpmArcRad>=184);
   CK(kWarmDialRad>=97&&kWarmTransRad>=112);
@@ -452,4 +452,68 @@ int main(){
   // warm-up single dial inside its card.
   CK(1110-kRpmArcRad-11>870&&1110+kRpmArcRad+11<=1402);
   CK(218+kWarmTransRad+11<=436);
+    // Multi-DID batch parse (0.8.9/0.3.4): fixed lengths + rest block.
+  { DidSpec sp[3]={{0x4205,2},{0x5822,1},{0x4000,0}};
+    uint8_t ans[64]={0x62,0x42,0x05,0x64,0x00,0x58,0x22,164,
+                     0x40,0x00}; memset(ans+10,0,32);
+    ans[16]=0x19; ans[17]=0x10;  // rpm raw 6416 (=3208 rpm) at block+6
+    size_t offs[3],lens[3];
+    CK(parse_multi_did(ans,42,sp,3,offs,lens));
+    CK(lens[0]==2&&lens[1]==1&&lens[2]==32);
+    CK(near(dec_boost_psi(ans+offs[0],lens[0],baro,2,1).value,
+            112*0.1450377f));
+    CK(near(dec_oil_temp(ans+offs[1],lens[1],1).value,104));
+    CK(near(dec_rpm_4000(ans+offs[2],lens[2],1).value,3208));
+    CK(!parse_multi_did(ans,41,sp,2,offs,lens));  // trailing bytes
+    uint8_t nrc[]={0x7F,0x22,0x31};
+    CK(!parse_multi_did(nrc,3,sp,3,offs,lens));
+    uint8_t wrong[]={0x62,0x42,0x06,0x64,0x00};
+    CK(!parse_multi_did(wrong,5,sp,1,offs,lens));
+    CK(!parse_multi_did(ans,4,sp,3,offs,lens));  // truncated
+    CK(did_data_len(0x4205)==2&&did_data_len(0x5822)==1&&
+       did_data_len(0x4000)==0); }
+  // Slow freshness: 8 s window, no blink between rotation refreshes.
+  { Reading sr; sr.valid=true; sr.value=85; sr.at_ms=1000;
+    CK(fresh_slow(sr,1000+3750));       // old 3 s window blinked here
+    CK(!fresh(sr,1000+3750));
+    CK(!fresh_slow(sr,1000+8001)); }    // really dead -> gray
+  // Controller top-menu focus (0.3.6): tilt up focus, rotate select,
+  // push activate, Back/tilt-down return without exiting.
+  { UiState u; CK(!u.top_focus);
+    ui_top_open(u); CK(u.top_focus&&u.top_sel==0);
+    CK(!ui_wheel(u,1)); CK(u.top_sel==1&&u.set.mode==kPageFull);
+    CK(!ui_tilt(u,1)); CK(u.top_sel==2);
+    CK(!ui_tilt(u,1)); CK(u.top_sel==2);  // clamp at WARM-UP
+    CK(ui_push(u)==kUiChanged);
+    CK(!u.top_focus&&u.set.mode==kPageWarm);
+    ui_top_open(u); CK(u.top_sel==2);
+    CK(ui_back(u)==kUiNone);              // Back returns, no exit
+    CK(!u.top_focus&&u.set.mode==kPageWarm);
+    ui_top_open(u); ui_wheel(u,-2); CK(u.top_sel==0);
+    CK(ui_push(u)==kUiChanged&&u.set.mode==kPageFull);
+    // Push on already-active section: no change, focus released.
+    ui_top_open(u); CK(ui_push(u)==kUiNone&&!u.top_focus);
+    // OPTION clears focus and opens menu; Back then closes menu.
+    ui_top_open(u); ui_option_key(u);
+    CK(!u.top_focus&&u.menu_open);
+    CK(ui_back(u)==kUiCloseMenu&&!u.menu_open);
+    // Body controls still work unfocused: wheel pages, tilt sections.
+    CK(ui_wheel(u,1)&&u.set.mode==kPageGear);
+    CK(ui_tilt(u,1)&&u.set.mode==kPageLaunch);
+    CK(ui_push(u)==kUiLaunchToggle);      // push arms on LAUNCH
+    CK(ui_back(u)==kUiExitApp); }         // Back exits from body
+  // Page-aware diag intervals.
+  CK(shift_diag_interval_ms(kPageWarm,false)==0);
+  CK(shift_diag_interval_ms(kPageFull,false)==500);
+  CK(shift_diag_interval_ms(kPageGear,false)==500);
+  CK(shift_diag_interval_ms(kPageRpm,false)==1000);
+  CK(shift_diag_interval_ms(kPageLaunch,false)==1000);
+  CK(shift_diag_interval_ms(kPageWarm,true)==1000);
+  // Fast RPM: fresh car-data beats diag, stale falls back.
+  { State st; float out=0; bool cd=false;
+    st.bank[0].rpm.valid=true; st.bank[0].rpm.value=3000;
+    st.bank[0].rpm.at_ms=1000;
+    st.cd_rpm.valid=true; st.cd_rpm.value=3100; st.cd_rpm.at_ms=1400;
+    CK(effective_rpm_fast(st,1500,&out,&cd,-1)&&cd&&near(out,3100));
+    CK(effective_rpm_fast(st,2500,&out,&cd,-1)&&!cd&&near(out,3000)); }
   printf("%d/%d passed\n",total-fails,total); return fails?1:0; }

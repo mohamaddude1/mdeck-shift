@@ -2,10 +2,10 @@
 // Read-only: only Diag::read (UDS 22). No clear/codes/control/routine/write.
 // Health check (NBT_LAUNCH=check) exits 0 before any window/GL. Mock/sim
 // data exists only in the separate desktop build (-DMDECK_SIM, src/sim.cpp).
-// Bridge 1.20, touch optional (controller fallback), status +
-// live-settings declared (release/package.args), Beat heartbeat around
-// post-ready GL setup. Version is passed to package.py at signing;
-// this constant only stamps the log.
+// v0.2.4: bridge 1.20 unified, touch optional (controller fallback),
+// status + live-settings declared (release/package.args), Beat heartbeat
+// around post-ready GL setup. Version is passed to package.py at signing
+// (coordinator, seq 12007); this constant only stamps the log.
 #include "app_render.hpp"
 #include "nbt/app/car_data.hpp"
 #include "nbt/app/clock.hpp"
@@ -27,10 +27,12 @@ static nbt::app::Lifecycle* g_lc=NULL;
 // (NBT_DATA_DIR/settings.txt). No data dir -> defaults, nothing written
 // anywhere else. Main thread only (input callbacks + render loop).
 static UiState g_ui; static char g_settings_path[512]="";
-static const char* kVersion="0.3.4";
+static const char* kVersion="0.3.6";
 static bool g_options_saved=false;  // settings.txt existed at load
 // DME mode mirrored for the poll thread (g_ui is main-thread only).
 static volatile int g_dme_mode=kDmeAuto;
+static volatile int g_mode_poll=kPageFull;  // page mirror for poll thread
+static volatile bool g_menu_open_poll=false;
 static void sync_dme_mode(){ g_dme_mode=g_ui.set.dme_mode; }
 // Persist + toast the result on screen (SETTINGS SAVED / NOT SAVED):
 // called on every settings change and when the Options menu closes,
@@ -138,8 +140,11 @@ static void on_controller(void*,const nbt_controller_wire_state&st,const nbt::co
     ev.pressed,st.keys,ev.rotation,g_ui.menu_open?1:0,g_ui.sel,g_ui.editing?1:0);
   if(ev.pressed&NBT_CONTROLLER_MENU){ nbt::app::log_info("exit: Menu"); if(g_lc) g_lc->request_stop(); return; }
   if(ev.pressed&NBT_CONTROLLER_BACK){
-    if(ui_back(g_ui)==kUiExitApp){ nbt::app::log_info("exit: Back"); if(g_lc) g_lc->request_stop(); }
-    else { nbt::app::log_info("options: Back closed menu/edit"); save_settings(); }
+    UiAction ba=ui_back(g_ui);
+    if(ba==kUiExitApp){ nbt::app::log_info("exit: Back"); if(g_lc) g_lc->request_stop(); }
+    else if(ba==kUiCloseMenu||ba==kUiChanged){
+      nbt::app::log_info("options: Back closed menu/edit"); save_settings(); }
+    else nbt::app::log_info("focus: Back returned to page");
     return; }
   if(ev.pressed&NBT_CONTROLLER_OPTION){ ui_option_key(g_ui);
     nbt::app::log_info("options: %s",g_ui.menu_open?"open":"closed"); }
@@ -153,8 +158,15 @@ static void on_controller(void*,const nbt_controller_wire_state&st,const nbt::co
     if(a==kUiChanged) save_settings(); }  // Done close: toast below
   if(ev.pressed&NBT_CONTROLLER_TILT_LEFT){ if(ui_tilt(g_ui,-1)) save_settings(); }
   if(ev.pressed&NBT_CONTROLLER_TILT_RIGHT){ if(ui_tilt(g_ui,1)) save_settings(); }
-  if(ev.pressed&NBT_CONTROLLER_TILT_UP){ if(ui_wheel(g_ui,-1)) save_settings(); }
-  if(ev.pressed&NBT_CONTROLLER_TILT_DOWN){ if(ui_wheel(g_ui,1)) save_settings(); }
+  if(ev.pressed&NBT_CONTROLLER_TILT_UP){
+    if(g_ui.menu_open){ if(ui_wheel(g_ui,-1)) save_settings(); }
+    else if(!g_ui.top_focus){ ui_top_open(g_ui);
+      nbt::app::log_info("focus: top menu sel=%d",g_ui.top_sel); } }
+  if(ev.pressed&NBT_CONTROLLER_TILT_DOWN){
+    if(g_ui.menu_open){ if(ui_wheel(g_ui,1)) save_settings(); }
+    else if(g_ui.top_focus){ g_ui.top_focus=false;
+      nbt::app::log_info("focus: tilt down returned to page"); }
+    else if(ui_wheel(g_ui,1)) save_settings(); }
   if(ev.rotation){ bool ch=ui_wheel(g_ui,(int)ev.rotation);
     nbt::app::log_info("wheel rot=%d menu=%d sel=%d mode=%s",
       ev.rotation,g_ui.menu_open?1:0,g_ui.sel,mode_name(g_ui.set.mode));
@@ -221,61 +233,147 @@ static int probe(nbt::app::Diag&d,uint8_t ecu,uint8_t*buf,size_t*n){
   if(st==nbt::app::Diag::kTimeout||st==nbt::app::Diag::kNoRoute)
     return -1;
   return 0; }
+static volatile int g_cd_rpm_changes=0;
 static void poll_car_data(nbt::app::CarData&car,uint64_t t){
   // Names declared --bridge-cds (release/package.args), nf-gauges route.
-  // Raw JSON logged on change: speed unit is unconfirmed (shown km/h)
-  // and gear/mode codes are verified against these lines in the car.
-  // iDrive writes a value when it changes; an unchanged one is still
-  // current, so it is re-stamped fresh each poll.
-  static const char*kNames[5]={"engine.RPMSpeed","engine.temperature",
-    "driving.speedActual","driving.gear","driving.mode"};
-  static char last[5][201]; static uint64_t seqs[5]={0,0,0,0,0};
-  for(int i=0;i<5;i++){ char v[201]; uint64_t seq=0;
+  // driving.mode is NOT read: {"error":401} on this car, unused.
+  // Gear logged only on an actual gear change (bridge sequence bumps
+  // every read and flooded the log). Temperatures at 1 Hz.
+  static const char*kNames[4]={"engine.RPMSpeed","engine.temperature",
+    "driving.speedActual","driving.gear"};
+  static char last[4][201]; static uint64_t last_temp=0;
+  static int last_gear_code=-999;
+  for(int i=0;i<4;i++){ char v[201]; uint64_t seq=0;
+    if(i==1&&t-last_temp<1000) continue;
     if(!car.read(kNames[i],v,sizeof v,&seq)) continue;
-    if(seq!=seqs[i]||strcmp(v,last[i])){
-      if(i>=3) nbt::app::log_info("car-data %s raw='%s'",kNames[i],v);
-      snprintf(last[i],sizeof last[i],"%s",v); seqs[i]=seq; }
+    if(i==1) last_temp=t;
+    if(strcmp(v,last[i])){ snprintf(last[i],sizeof last[i],"%s",v);
+      if(i==0) g_cd_rpm_changes++; }
     pthread_mutex_lock(&g_mu);
     switch(i){
       case 0: g_state.cd_rpm=dec_cd_rpm(v,t); break;
       case 1: g_state.cd_coolant=dec_cd_temp(v,"engine",t);
               g_state.cd_oil=dec_cd_temp(v,"oil",t); break;
       case 2: g_state.speed=dec_cd_speed(v,t); break;
-      case 3: g_state.gear=dec_cd_gear(v,t); break;
-      case 4: { int m=0; g_state.cd_mode_valid=dec_cd_mode(v,&m);
-                if(g_state.cd_mode_valid) g_state.cd_mode=m; } break;
+      case 3: g_state.gear=dec_cd_gear(v,t);
+              if(g_state.gear.valid&&
+                 g_state.gear.raw_code!=last_gear_code){
+                last_gear_code=g_state.gear.raw_code;
+                nbt::app::log_info("car-data driving.gear raw='%s'",v); }
+              break;
     }
     pthread_mutex_unlock(&g_mu); } }
 
+// Car-data on its own thread at 20 Hz (page-poll build): speed/gear/
+// RPM are the shown values on FULL/GEAR/RPM/LAUNCH, and the launch
+// timer feeds from them every render frame. File-backed cheap reads
+// (~1 ms car log), decoupled from diag latency (~113 ms/req).
+static void* car_data_thread(void*){
+  nbt::app::CarData car; const bool car_ok=car.init();
+  pthread_mutex_lock(&g_mu); g_state.car_data_ok=car_ok;
+  pthread_mutex_unlock(&g_mu);
+  nbt::app::log_info("mdeck-shift car-data %s (20 Hz thread)",
+    car_ok?"ready":"unavailable");
+  while(g_run){
+    uint64_t t=nbt::app::monotonic_ms();
+    if(car_ok) poll_car_data(car,t);
+    uint64_t el=nbt::app::monotonic_ms()-t;
+    if(el<50) usleep((useconds_t)(50-el)*1000); }
+  return NULL; }
+
+// Page-aware diag polling (0.3.6). 0.3.5 car log: ~244 ms cycle,
+// diag avg 113 ms x2 req (temp+RPM batch per bank every cycle, even
+// on pages showing no temps). Now only shown values are polled:
+//  WARM-UP: oil+coolant batch per bank back-to-back (~226 ms,
+//    ~4.4 Hz temps; was alternating oil/coolant ~2 Hz each),
+//    trans every 8th cycle.
+//  FULL/GEAR: R/L diag RPM pill at 2 Hz; big RPM is car-data 20 Hz.
+//  RPM/LAUNCH/menu: diag 1 Hz presence/fallback only.
+// Twin diag ceiling is 2 req x ~113 ms; single-DME warm ~8.8 Hz.
 static void* poll_thread(void*){
   nbt::app::Diag diag; const bool diag_ok=diag.init();
-  nbt::app::CarData car; const bool car_ok=car.init();
   pthread_mutex_lock(&g_mu); g_state.diag_ok=diag_ok;
-  g_state.car_data_ok=car_ok; pthread_mutex_unlock(&g_mu);
-  nbt::app::log_info("mdeck-shift diag %s car-data %s",
-    diag_ok?"ready":"unavailable",car_ok?"ready":"unavailable");
-  uint8_t buf[64]; size_t n=0; uint64_t last_cd=0;
+  pthread_mutex_unlock(&g_mu);
+  nbt::app::log_info("mdeck-shift diag %s (page-aware)",
+    diag_ok?"ready":"unavailable");
+  uint8_t buf[64]; size_t n=0;
   DmeDetector det; uint64_t last_probe[2]={0,0};
-  // 0.3.3: warm-up temps were 5 blocking reads in one cycle every
-  // second (RPM froze that cycle, worse on a timeout: Diag::read
-  // default 2000 ms). Now ONE temp read per cycle round-robin, RPM
-  // every cycle, adaptive sleep to ~12 Hz, last-good kept on a miss.
-  int temp_idx=0; uint64_t stat_at=0; int stat_cycles=0;
+  int level[2]={1,1}; int reject_streak[2]={0,0};
+  int timeout_streak[2]={0,0}; uint64_t level_changed[2]={0,0};
+  uint64_t cycle=0; uint64_t last_diag=0;
+  uint64_t stat_at=0; int stat_cycles=0;
   uint64_t stat_cycle_ms=0,stat_max_ms=0;
-  static const int kTemps[][3]={{0,1,0x5822},{1,1,0x5822},
-    {0,2,0x4300},{1,2,0x4300},{0,99,0x6000}};
-  while(g_run){ uint64_t t=nbt::app::monotonic_ms();
+  int stat_diag_reqs=0; uint64_t stat_diag_ms=0;
+  while(g_run){
+    int mode=g_mode_poll;
+    int interval=shift_diag_interval_ms(mode,g_menu_open_poll);
+    uint64_t now=nbt::app::monotonic_ms();
+    if(interval>0&&last_diag&&now-last_diag<(uint64_t)interval){
+      usleep(20000); continue; }  // page shows car-data; diag at pace
+    uint64_t t=now; last_diag=t; cycle++;
+    bool warm=(mode==kPageWarm&&!g_menu_open_poll);
     bool skip_bank[2]={false,false}; int res[2]={0,0};
-    if(diag_ok){ bool probed[2]={false,false};
+    bool probed[2]={false,false};
+    if(diag_ok){
       for(int b=0;b<2;b++){
         if(g_dme_mode==kDmeSingle&&b==1){ skip_bank[b]=true; continue; }
         if(det.presence[b]==kDmeAbsent&&g_dme_mode!=kDmeTwin&&
            t-last_probe[b]<kDmeReprobeMs){ skip_bank[b]=true; continue; }
         last_probe[b]=t; probed[b]=true;
-        res[b]=probe(diag,bank_ecu(b),buf,&n);
-        if(res[b]>0&&n>0)
-          put(b,-1,dec_rpm_4000(buf,n,nbt::app::monotonic_ms()));
-        // miss: keep last RPM; freshness + detector handle it
+        uint64_t t0=nbt::app::monotonic_ms();
+        if(warm&&level[b]>0){
+          // Oil + coolant in one request per bank.
+          DidSpec specs[2]={{0x5822,1},{0x4300,2}};
+          uint8_t uds[5]={0x22,0x58,0x22,0x43,0x00};
+          uint8_t ans[160]; size_t got=0;
+          nbt::app::Diag::Status st=diag.request(bank_ecu(b),uds,5,
+            ans,sizeof ans,&got,400);
+          int r;
+          if(st==nbt::app::Diag::kTimeout||
+             st==nbt::app::Diag::kNoRoute) r=-1;
+          else if(st!=nbt::app::Diag::kOk) r=-2;
+          else if(got>=1&&ans[0]==0x7F) r=0;
+          else { size_t offs[2],lens[2];
+            if(!parse_multi_did(ans,got,specs,2,offs,lens)) r=0;
+            else { r=1; uint64_t done=nbt::app::monotonic_ms();
+              Reading o=dec_oil_temp(ans+offs[0],lens[0],done);
+              if(o.valid) put(b,1,o);
+              Reading c=dec_coolant(ans+offs[1],lens[1],done);
+              if(c.valid) put(b,2,c); } }
+          res[b]=r==1||r==0?1:(r==-1?-1:0);
+          if(r==1){ reject_streak[b]=0; timeout_streak[b]=0; }
+          else if(r==0){ timeout_streak[b]=0;
+            if(++reject_streak[b]>=2&&level[b]>0){
+              level[b]=0; reject_streak[b]=0; level_changed[b]=t;
+              nbt::app::log_info("dme %02x multi-did rejected, "
+                "single reads",bank_ecu(b)); } }
+          else if(r==-1){
+            if(++timeout_streak[b]>=4&&level[b]>0){
+              level[b]=0; timeout_streak[b]=0; level_changed[b]=t;
+              nbt::app::log_info("dme %02x multi-did timeouts, "
+                "single reads",bank_ecu(b)); } }
+        } else if(warm){
+          // Single-read fallback: alternate oil/coolant per bank.
+          bool oil=(cycle+b)%2==0;
+          if(rd(diag,bank_ecu(b),oil?0x5822:0x4300,buf,&n,400)){
+            res[b]=1;
+            Reading r=oil?dec_oil_temp(buf,n,nbt::app::monotonic_ms())
+                         :dec_coolant(buf,n,nbt::app::monotonic_ms());
+            if(r.valid) put(b,oil?1:2,r);
+          } else res[b]=-1;
+          if(res[b]>0&&t-level_changed[b]>=30000){
+            level[b]=1; level_changed[b]=t;
+            nbt::app::log_info("dme %02x multi-did re-probe",
+                               bank_ecu(b)); }
+        } else {
+          // Non-warm pages: diag RPM only (R/L pill, presence,
+          // fallback if car-data dies). No temps polled.
+          int pr=probe(diag,bank_ecu(b),buf,&n);
+          res[b]=pr;
+          if(pr>0&&n>0)
+            put(b,-1,dec_rpm_4000(buf,n,nbt::app::monotonic_ms())); }
+        stat_diag_reqs++; stat_diag_ms+=
+          nbt::app::monotonic_ms()-t0;
       }
       for(int b=0;b<2;b++) if(probed[b]){
         bool other=probed[1-b]&&res[1-b]>0;
@@ -293,30 +391,33 @@ static void* poll_thread(void*){
                           g_dme_mode==kDmeSingle)){
           Reading inv; inv.at_ms=t; put(b,-1,inv);
           put(b,1,inv); put(b,2,inv); }
-      // ONE warm-up temp per cycle.
-      { const int*tp=kTemps[temp_idx%5]; temp_idx++;
-        int b=tp[0],ci=tp[1]; uint16_t did=(uint16_t)tp[2];
-        if(ci==99||(!skip_bank[b]&&res[b]>0)){
-          uint8_t ecu=ci==99?0x18:bank_ecu(b);
-          if(rd(diag,ecu,did,buf,&n,500)){
-            uint64_t done=nbt::app::monotonic_ms();
-            Reading r=ci==99?dec_trans_temp(buf,n,done):
-                      ci==1?dec_oil_temp(buf,n,done):
-                            dec_coolant(buf,n,done);
-            if(r.valid) put(b,ci,r); } } } }
-    if(car_ok&&t-last_cd>=100){ last_cd=t; poll_car_data(car,t); }
+      // Trans temp only on WARM-UP, every 8th warm cycle.
+      if(warm&&cycle%8==0){
+        uint64_t t0=nbt::app::monotonic_ms();
+        if(rd(diag,0x18,0x6000,buf,&n,500)){
+          Reading r=dec_trans_temp(buf,n,nbt::app::monotonic_ms());
+          if(r.valid) put(0,99,r); }
+        stat_diag_reqs++; stat_diag_ms+=
+          nbt::app::monotonic_ms()-t0; }
+    }
     uint64_t elapsed=nbt::app::monotonic_ms()-t;
     stat_cycles++; stat_cycle_ms+=elapsed;
     if(elapsed>stat_max_ms) stat_max_ms=elapsed;
     if(t-stat_at>=5000&&stat_cycles>0){ stat_at=t;
       nbt::app::log_info("poll: %d cycles/5s avg %llums max %llums "
-        "(rpm every cycle)",stat_cycles,
-        (unsigned long long)(stat_cycle_ms/stat_cycles),
-        (unsigned long long)stat_max_ms);
-      stat_cycles=0; stat_cycle_ms=0; stat_max_ms=0; }
-    if(diag_ok&&res[0]<=0&&res[1]<=0&&g_dme_mode!=kDmeSingle)
+        "diag %d req avg %llums multi %d/%d mode %s "
+        "cd-rpm-changes %d",
+        stat_cycles,(unsigned long long)(stat_cycle_ms/stat_cycles),
+        (unsigned long long)stat_max_ms,stat_diag_reqs,
+        (unsigned long long)(stat_diag_reqs?
+          stat_diag_ms/stat_diag_reqs:0),
+        level[0],level[1],mode_name(mode),g_cd_rpm_changes);
+      stat_cycles=0; stat_cycle_ms=0; stat_max_ms=0;
+      stat_diag_reqs=0; stat_diag_ms=0; g_cd_rpm_changes=0; }
+    if(diag_ok&&res[0]<=0&&res[1]<=0&&g_dme_mode!=kDmeSingle&&
+       !skip_bank[0]&&!skip_bank[1])
       usleep(500000);  // both DMEs silent: back off
-    else if(elapsed<80) usleep((useconds_t)(80-elapsed)*1000); }
+    else if(warm&&elapsed<80) usleep((useconds_t)(80-elapsed)*1000); }
   diag.cancel(); return NULL; }
 static const char* kVS="attribute vec2 p;varying vec2 v;void main(){v=p*0.5+0.5;gl_Position=vec4(p,0.,1.);}";
 static const char* kFS="precision mediump float;varying vec2 v;uniform sampler2D t;"
@@ -348,7 +449,10 @@ int main(int argc,char**argv){
   if(lc.is_user_mode() && !video.init(lc.surface_id(),&cfg)) return 1;
   if(!lc.send_ready()) return 1;
   pthread_t th; bool have_th=false;
-  if(!sim && lc.is_user_mode()) have_th=pthread_create(&th,NULL,poll_thread,NULL)==0;
+  pthread_t cdth; bool have_cd=false;
+  if(!sim && lc.is_user_mode()){
+    have_th=pthread_create(&th,NULL,poll_thread,NULL)==0;
+    have_cd=pthread_create(&cdth,NULL,car_data_thread,NULL)==0; }
   // Heartbeat: Beat keeps the manager heartbeat up (250 ms thread, max
   // 30 s) while GL shader compile/link blocks the main loop after
   // send_ready(); the frame loop itself ticks every frame and diag
@@ -392,6 +496,7 @@ int main(int argc,char**argv){
       toast_if_menu_closed(was_open); }
     if(lc.controller_fd()>=0) ctrl.poll(lc.controller_fd(),on_controller,NULL);
     if(lc.touch_fd()>=0) touch.poll(lc.touch_fd(),1440,540,on_touch,NULL);
+    g_mode_poll=g_ui.set.mode; g_menu_open_poll=g_ui.menu_open;
     State snap; pthread_mutex_lock(&g_mu); snap=g_state; pthread_mutex_unlock(&g_mu);
     // Launch timer fed every frame from fresh car-data speed; a new
     // persisted best saves silently (no toast mid-run).
@@ -410,7 +515,7 @@ int main(int argc,char**argv){
     // reloads live-settings; apply phone edits the frame they arrive.
     float rpm=0; bool from_cd=false; int sb=0;
     bool single=single_dme_layout(g_ui.set.dme_mode,snap,&sb);
-    bool rpm_ok=effective_rpm(snap,now,&rpm,&from_cd,single?sb:-1);
+    bool rpm_ok=effective_rpm_fast(snap,now,&rpm,&from_cd,single?sb:-1);
     char gear[8]; gear_text(gear,sizeof gear,snap.gear);
     if(!snap.gear.valid||!fresh_gear(snap.gear,now))
       snprintf(gear,sizeof gear,"--");
@@ -421,4 +526,5 @@ int main(int argc,char**argv){
       apply_live_settings(lc,false); }
     usleep(40000); }  // ~25fps
   g_run=false; if(have_th) pthread_join(th,NULL);
+  if(have_cd) pthread_join(cdth,NULL);
   video.shutdown(); lc.close_fds(); return 0; }
