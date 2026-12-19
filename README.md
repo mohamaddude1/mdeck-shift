@@ -1,6 +1,6 @@
 # MDeck Shift
 
-Version 0.3.3 · app id `mdeck-shift` · bridge 1.20 ·
+Version 0.3.9 · app id `mdeck-shift` · bridge 1.20 ·
 compat `nbt_6.5_armv7` · licence MPL-2.0 (see `LICENSE`)
 
 MDECK SHIFT is a native QNX app for NBT EVO head units (1440x540)

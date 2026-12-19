@@ -454,7 +454,7 @@ static const Rect kOptionsHit={1210,442,204,86};
 // button padded for a finger, still inside the header band.
 static const Rect kExitBtn={1298,10,104,30};
 static const Rect kExitHit={1286,0,128,52};
-// Top menu tabs, centred in the header between the exact ///M logo
+// Top menu tabs, centred in the header between the MDeck mark
 // (ends x=111) and the status pill (starts >=1139 even for CAR DATA).
 // Drawn 220x36 at y=7 inside a 692x40 container; hit fills the 52px
 // header band so a finger cannot miss vertically.
