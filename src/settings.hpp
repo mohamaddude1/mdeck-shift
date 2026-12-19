@@ -49,13 +49,13 @@ inline Settings clamp_settings(Settings s){
   if(s.shift_page<0||s.shift_page>=kShiftPageCount)
     s.shift_page=kPageFull;
   if(s.mode<kShiftPageCount) s.shift_page=s.mode;  // SHIFT page wins
-  s.shift_rpm=(s.shift_rpm+kShiftRpmStep/2)/kShiftRpmStep*kShiftRpmStep;
   if(s.shift_rpm<kShiftRpmMin) s.shift_rpm=kShiftRpmMin;
   if(s.shift_rpm>kShiftRpmMax) s.shift_rpm=kShiftRpmMax;
-  s.warm_target=(s.warm_target+kWarmTargetStep/2)/kWarmTargetStep*
-                kWarmTargetStep;
+  s.shift_rpm=(s.shift_rpm+kShiftRpmStep/2)/kShiftRpmStep*kShiftRpmStep;
   if(s.warm_target<kWarmTargetMin) s.warm_target=kWarmTargetMin;
   if(s.warm_target>kWarmTargetMax) s.warm_target=kWarmTargetMax;
+  s.warm_target=(s.warm_target+kWarmTargetStep/2)/kWarmTargetStep*
+                kWarmTargetStep;
   if(s.dme_mode<kDmeAuto) s.dme_mode=kDmeAuto;
   if(s.dme_mode>kDmeSingle) s.dme_mode=kDmeSingle;
   for(int i=0;i<kSplitCount;i++)
@@ -106,6 +106,9 @@ inline int serialize_settings(const Settings&s,char*out,size_t n){
     if(c.best_ms[i]>0)
       w+=snprintf(out+w,n-w,"best_%d=%d\n",kSplitKmh[i],c.best_ms[i]);
   return w; }
+inline int parse_int_clamped(const char*v){  // atoi overflow is UB
+  long n=strtol(v,NULL,10);
+  if(n<-1000000)n=-1000000; if(n>1000000)n=1000000; return (int)n; }
 inline Settings parse_settings(const char*text){
   Settings s; if(!text) return s;
   const char*p=text;
@@ -117,16 +120,16 @@ inline Settings parse_settings(const char*text){
     char*eq=strchr(line,'=');
     if(eq){ *eq=0; const char*v=eq+1;
       if(!strcmp(line,"units")) s.units=!strcmp(v,"mph")?kMph:kKmh;
-      else if(!strcmp(line,"shift_rpm")) s.shift_rpm=atoi(v);
+      else if(!strcmp(line,"shift_rpm")) s.shift_rpm=parse_int_clamped(v);
       else if(!strcmp(line,"mode")) s.mode=mode_from_key(v);
       else if(!strcmp(line,"shift_page")){
         int sp=mode_from_key(v);
         if(sp<kShiftPageCount) s.shift_page=sp; }
-      else if(!strcmp(line,"warm_target")) s.warm_target=atoi(v);
+      else if(!strcmp(line,"warm_target")) s.warm_target=parse_int_clamped(v);
       else if(!strcmp(line,"dme_mode")) s.dme_mode=dme_mode_from_key(v);
       else for(int i=0;i<kSplitCount;i++){ char k[16];
         snprintf(k,sizeof k,"best_%d",kSplitKmh[i]);
-        if(!strcmp(line,k)) s.best_ms[i]=atoi(v); }
+        if(!strcmp(line,k)) s.best_ms[i]=parse_int_clamped(v); }
     }
     if(!eol) break; p=eol+1; }
   return clamp_settings(s); }
@@ -149,7 +152,7 @@ inline bool apply_live_setting(Settings&s,const char*key,const char*value){
     // Declared choices only; anything else (incl. in-range OPTIONS-only
     // values like 6900) is not a live-settings value: ignore it.
     static const int kChoices[]={6000,6400,6600,6800,7000,7200};
-    int v=atoi(value); bool ok=false;
+    int v=parse_int_clamped(value); bool ok=false;
     for(size_t i=0;i<sizeof kChoices/sizeof kChoices[0];i++)
       if(v==kChoices[i]) ok=true;
     if(!ok) return false;
@@ -161,7 +164,7 @@ inline bool apply_live_setting(Settings&s,const char*key,const char*value){
     else return false; }
   else if(!strcmp(key,"warm_target")){
     static const int kChoices[]={70,80,90,100,110};
-    int v=atoi(value); bool ok=false;
+    int v=parse_int_clamped(value); bool ok=false;
     for(size_t i=0;i<sizeof kChoices/sizeof kChoices[0];i++)
       if(v==kChoices[i]) ok=true;
     if(!ok) return false;
@@ -183,14 +186,18 @@ inline bool apply_live_setting(Settings&s,const char*key,const char*value){
 // no saved OPTIONS, the live value is the initial setting.
 inline bool live_should_apply(bool startup,bool marker_present,
                               bool marker_equals,bool options_saved){
-  if(!startup) return true;
+  // With a marker, only a key whose manager value actually changed
+  // applies -- at startup or while running. Applying every key on
+  // any live change would clobber on-car OPTIONS edits to the other
+  // keys with the manager's stale snapshot.
   if(marker_present) return !marker_equals;
+  if(!startup) return true;  // no marker: cannot diff, apply snapshot
   return !options_saved; }
 // Status capability line (<=24 printable ASCII, tick() throttles to 1 Hz):
 // "6120 rpm G3", "SHIFT 6900 G3" at/above the shift point, "-- rpm --".
 inline void format_status(char*out,size_t n,bool rpm_valid,float rpm,
                           const char*gear,int shift_rpm){
-  if(!rpm_valid){ snprintf(out,n,"-- rpm --"); return; }
+  if(!rpm_valid||!(rpm==rpm)){ snprintf(out,n,"-- rpm --"); return; }
   int r=(int)(rpm+0.5f); if(r<0)r=0; if(r>12000)r=12000;
   if(r>=shift_rpm) snprintf(out,n,"SHIFT %d G%s",r,gear?gear:"--");
   else snprintf(out,n,"%d rpm G%s",r,gear?gear:"--"); }
@@ -315,6 +322,7 @@ inline void ui_top_open(UiState&u){
   u.top_focus=true; u.top_sel=section_of_mode(u.set.mode); }
 inline void ui_top_move(UiState&u,int detents){
   if(!u.top_focus) return;
+  if(detents>24)detents=24; if(detents<-24)detents=-24;
   int s=u.top_sel+detents;
   if(s<0)s=0; if(s>=kSectionCount)s=kSectionCount-1;  // clamp, tab style
   u.top_sel=s; }
@@ -323,9 +331,7 @@ inline void ui_top_move(UiState&u,int detents){
 // RPM/LAUNCH/menu show only car-data values -> 1 Hz presence/fallback.
 inline int shift_diag_interval_ms(int mode,bool menu_open){
   if(menu_open) return 1000;
-  if(mode==kPageWarm) return 0;
-  if(mode==kPageFull||mode==kPageGear) return 500;
-  return 1000; }
+  return mode==kPageWarm?0:1000; }  // CDS primary; diag pill/presence 1 Hz;
 // Adjust one setting by dir (+1/-1); returns true only on a real change
 // (so spinning against a clamp does not rewrite settings.txt). Shift
 // point clamps (no wrap, so a long spin cannot jump 7500 -> 5000);
@@ -442,7 +448,7 @@ inline int swipe_steps(int dist,int per){
 
 struct Rect { int x,y,w,h; };
 // Drawn OPTIONS pill, bottom-right (right edge on the 38px margin).
-// Wide enough for the ///M logo (14px tall = 39px wide) + gap + the
+// Wide enough for the MDeck bars (14px tall = 17px wide) + gap + the
 // full OPTIONS word with even padding; the logo must not cover the O.
 static const Rect kOptionsBtn={1222,458,180,42};
 // Hit area is deliberately larger than the pill (finger, not cursor):

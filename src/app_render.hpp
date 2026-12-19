@@ -51,7 +51,7 @@ struct ShiftSmooth {
     State d=raw;
     for(int b=0;b<2;b++){
       d.bank[b].rpm=smooth_reading(bank_rpm[b],raw.bank[b].rpm,
-                                   fresh(raw.bank[b].rpm,now),now,70);
+                                   fresh(raw.bank[b].rpm,now),now,50);
       d.bank[b].ch[1]=smooth_reading(oil[b],raw.bank[b].ch[1],
                                      fresh_slow(raw.bank[b].ch[1],now),
                                      now,300);
@@ -59,7 +59,7 @@ struct ShiftSmooth {
                                      fresh_slow(raw.bank[b].ch[2],now),
                                      now,300); }
     d.cd_rpm=smooth_reading(cd_rpm,raw.cd_rpm,
-                            fresh_window(raw.cd_rpm,now,500),now,70);
+                            fresh_window(raw.cd_rpm,now,1000),now,50);
     d.speed=smooth_reading(speed,raw.speed,fresh(raw.speed,now),now,90);
     d.trans=smooth_reading(trans,raw.trans,fresh_slow(raw.trans,now),
                            now,300);
@@ -125,7 +125,9 @@ inline void page_full(FB&f,const State&s,const Settings&set,const Live&L,
 #ifdef MDECK_SIM
   else if(s.sim) pill(f,330,468,"SIM LAYOUT",15,kFaint,kBorderSoft,1.5f);
 #endif
-  else pill(f,330,468,"CAR DATA · KM/H",15,kFaint,kBorderSoft,1.5f);
+  else { char pb[32]; snprintf(pb,sizeof pb,"CAR DATA \xC2\xB7 %s",
+           set.units==kMph?"MPH":"KM/H");
+         pill(f,330,468,pb,15,kFaint,kBorderSoft,1.5f); }
   // Right: RPM (higher bank); amber zone tracks the shift point
   // (shift-300 .. shift+400, crimson above; 6500-7200 at the default).
   static const char*rpm_nums[]={"0","4","8"};
@@ -273,11 +275,14 @@ inline void warm_column(FB&f,float x,const char*title,const Channel&c,
                         const Reading&r0,const Reading&r1,uint64_t now_ms){
   card(f,x,104,436,352);
   text_c(f,x+218,128,title,22,kWhite,5);
-  dial(f,x+112,276,kWarmDialRad,c,r0,48);
-  dial(f,x+324,276,kWarmDialRad,c,r1,48);
+  Reading d0=r0,d1=r1;  // stale (>8 s) dials gray to --, never freeze
+  if(!fresh_slow(r0,now_ms))d0.valid=false;
+  if(!fresh_slow(r1,now_ms))d1.valid=false;
+  dial(f,x+112,276,kWarmDialRad,c,d0,48);
+  dial(f,x+324,276,kWarmDialRad,c,d1,48);
   text_c(f,x+112,392,"BANK 1",15,kFaint,2.5f);
   text_c(f,x+324,392,"BANK 2",15,kFaint,2.5f);
-  bool v0=fresh(r0,now_ms), v1=fresh(r1,now_ms);
+  bool v0=fresh_slow(r0,now_ms), v1=fresh_slow(r1,now_ms);
   char b[32];
   if(v0&&v1) snprintf(b,sizeof b,"Δ %.0f",fabsf(r0.value-r1.value));
   else snprintf(b,sizeof b,"Δ --");
@@ -286,10 +291,11 @@ inline void warm_column(FB&f,float x,const char*title,const Channel&c,
 // label, SINGLE DME pill where the twin delta pill sits.
 inline void warm_single_column(FB&f,float x,const char*title,
                                const Channel&c,const Reading&r,
-                               const Settings&set){
+                               const Settings&set,uint64_t now_ms){
   card(f,x,104,436,352);
   text_c(f,x+218,128,title,22,kWhite,5);
-  dial(f,x+218,282,kWarmTransRad,c,r,54);
+  Reading d=r; if(!fresh_slow(r,now_ms))d.valid=false;  // stale -> --
+  dial(f,x+218,282,kWarmTransRad,c,d,54);
   char b[32];
   snprintf(b,sizeof b,"SINGLE DME%s",
            set.dme_mode==kDmeAuto?" \xC2\xB7 AUTO":"");
@@ -298,9 +304,9 @@ inline void page_warm(FB&f,const State&s,const Settings&set,
                       const Live&L,uint64_t now_ms){
   if(L.single){
     warm_single_column(f,38,"OIL TEMP",kChannels[1],
-                       s.bank[L.sb].ch[1],set);
+                       s.bank[L.sb].ch[1],set,now_ms);
     warm_single_column(f,502,"COOLANT",kChannels[2],
-                       s.bank[L.sb].ch[2],set);
+                       s.bank[L.sb].ch[2],set,now_ms);
   } else {
     warm_column(f,38,"OIL TEMP",kChannels[1],s.bank[0].ch[1],
                 s.bank[1].ch[1],now_ms);
@@ -308,11 +314,12 @@ inline void page_warm(FB&f,const State&s,const Settings&set,
                 s.bank[1].ch[2],now_ms); }
   card(f,966,104,436,352);
   text_c(f,1184,128,"TRANS TEMP",22,kWhite,5);
-  dial(f,1184,282,kWarmTransRad,kChannels[3],s.trans,54);
+  { Reading td=s.trans; if(!fresh_slow(td,now_ms))td.valid=false;
+    dial(f,1184,282,kWarmTransRad,kChannels[3],td,54); }
   text_c(f,1184,412,"GEARBOX",15,kFaint,2.5f);
   // Governing temps: colder bank in twin, the single DME in single.
-  bool ov[2]={fresh(s.bank[0].ch[1],now_ms),fresh(s.bank[1].ch[1],now_ms)};
-  bool cv[2]={fresh(s.bank[0].ch[2],now_ms),fresh(s.bank[1].ch[2],now_ms)};
+  bool ov[2]={fresh_slow(s.bank[0].ch[1],now_ms),fresh_slow(s.bank[1].ch[1],now_ms)};
+  bool cv[2]={fresh_slow(s.bank[0].ch[2],now_ms),fresh_slow(s.bank[1].ch[2],now_ms)};
   if(L.single){ ov[1-L.sb]=false; cv[1-L.sb]=false; }
   float oil_min=ov[0]&&ov[1]?(s.bank[0].ch[1].value<s.bank[1].ch[1].value
     ?s.bank[0].ch[1].value:s.bank[1].ch[1].value)
@@ -323,10 +330,14 @@ inline void page_warm(FB&f,const State&s,const Settings&set,
   WarmStatus ws=warm_status(ov[0]||ov[1],oil_min,cv[0]||cv[1],cool_min,
                             set.warm_target);
   char b[64];
-  if(ws==kWarmNoData&&(fresh(s.cd_oil,now_ms)||fresh(s.cd_coolant,now_ms)))
-    snprintf(b,sizeof b,"CAR DATA · OIL %.0f · COOLANT %.0f °C",
-             fresh(s.cd_oil,now_ms)?s.cd_oil.value:0,
-             fresh(s.cd_coolant,now_ms)?s.cd_coolant.value:0);
+  if(ws==kWarmNoData&&(fresh(s.cd_oil,now_ms)||fresh(s.cd_coolant,now_ms))){
+    char ob[16],cb[16];
+    if(fresh(s.cd_oil,now_ms))snprintf(ob,sizeof ob,"%.0f",s.cd_oil.value);
+    else snprintf(ob,sizeof ob,"--");
+    if(fresh(s.cd_coolant,now_ms))
+      snprintf(cb,sizeof cb,"%.0f",s.cd_coolant.value);
+    else snprintf(cb,sizeof cb,"--");
+    snprintf(b,sizeof b,"CAR DATA \xC2\xB7 OIL %s \xC2\xB7 COOLANT %s \xC2\xB0""C",ob,cb); }
   else if(ws==kWarmReady)
     snprintf(b,sizeof b,"READY · OIL %.0f / %d °C",oil_min,set.warm_target);
   else if(ws==kWarmWarming)

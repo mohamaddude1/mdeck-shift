@@ -13,6 +13,7 @@
 #include "nbt/app/lifecycle.hpp"
 #include "nbt/app/log.hpp"
 #include "nbt/app/video.hpp"
+#include "nbt/frontend/save_file.hpp"
 #include "nbt/controller/input.hpp"
 #include "nbt/touch/input.hpp"
 #include <GLES2/gl2.h>
@@ -27,39 +28,46 @@ static nbt::app::Lifecycle* g_lc=NULL;
 // (NBT_DATA_DIR/settings.txt). No data dir -> defaults, nothing written
 // anywhere else. Main thread only (input callbacks + render loop).
 static UiState g_ui; static char g_settings_path[512]="";
-static const char* kVersion="0.3.9";
+static const char* kVersion="0.3.12";
 static bool g_options_saved=false;  // settings.txt existed at load
 // DME mode mirrored for the poll thread (g_ui is main-thread only).
 static volatile int g_dme_mode=kDmeAuto;
 static volatile int g_mode_poll=kPageFull;  // page mirror for poll thread
 static volatile bool g_menu_open_poll=false;
 static void sync_dme_mode(){ g_dme_mode=g_ui.set.dme_mode; }
-// Persist + toast the result on screen (SETTINGS SAVED / NOT SAVED):
-// called on every settings change and when the Options menu closes,
-// so the driver always gets confirmation. Never claims saved on a
-// failed write.
+// Persist off the main thread (SDK frontend::SaveWriter: synced
+// .next + rename on its own thread; the head-unit disk can take
+// seconds and syncing here would stall render/heartbeat).
+// Toast/log fire on the main loop when the writer goes idle, so
+// SAVED is never claimed before the write lands. Same-path submits
+// coalesce in the writer, so wheel/tilt edit bursts write once.
+static nbt::frontend::SaveWriter g_writer;
+static bool g_save_pending=false;
+static bool g_save_toast=false;
+static char g_save_note[128]="";
 static bool save_settings(bool toast=true){
   sync_dme_mode();
-  bool ok=false;
-  if(!g_settings_path[0])
+  if(!g_settings_path[0]){
     nbt::app::log_info("settings: no data dir, not saved");
-  else {
-    char buf[256]; serialize_settings(g_ui.set,buf,sizeof buf);
-    char tmp[544]; snprintf(tmp,sizeof tmp,"%s.tmp",g_settings_path);
-    FILE*f=fopen(tmp,"w");
-    if(!f) nbt::app::log_info("settings: cannot open %s",tmp);
-    else { fputs(buf,f); fflush(f); fsync(fileno(f));  // survive a power cut
-      if(fclose(f)!=0){ nbt::app::log_info("settings: write %s failed",tmp);
-        remove(tmp); }
-      else if(rename(tmp,g_settings_path)!=0)
-        nbt::app::log_info("settings: rename to %s failed",g_settings_path);
-      else { ok=true;
-        nbt::app::log_info("settings saved units=%s shift_rpm=%d mode=%s",
-          units_name(g_ui.set.units),g_ui.set.shift_rpm,
-          mode_name(g_ui.set.mode)); } } }
-  if(toast) ui_show_toast(g_ui,ok?kToastSaved:kToastNotSaved,
+    if(toast) ui_show_toast(g_ui,kToastNotSaved,nbt::app::monotonic_ms());
+    return false; }
+  char buf[256]; serialize_settings(g_ui.set,buf,sizeof buf);
+  if(!g_writer.submit(g_settings_path,buf,strlen(buf))){
+    nbt::app::log_info("settings: writer refused submit, not saved");
+    if(toast) ui_show_toast(g_ui,kToastNotSaved,nbt::app::monotonic_ms());
+    return false; }
+  g_save_pending=true; g_save_toast=g_save_toast||toast;
+  snprintf(g_save_note,sizeof g_save_note,
+    "settings saved units=%s shift_rpm=%d mode=%s",
+    units_name(g_ui.set.units),g_ui.set.shift_rpm,mode_name(g_ui.set.mode));
+  return true; }
+static void save_poll(){
+  if(!g_save_pending||g_writer.busy()) return;
+  bool ok=g_writer.finish(NULL,NULL); g_save_pending=false;
+  nbt::app::log_info("%s",ok?g_save_note:"settings: SAVE FAILED");
+  if(g_save_toast) ui_show_toast(g_ui,ok?kToastSaved:kToastNotSaved,
                 nbt::app::monotonic_ms());
-  return ok; }
+  g_save_toast=false; }
 // Menu just closed (Done / outside tap / OPTION toggle): persist and
 // toast, even if the last change already saved, so closing always
 // confirms. Callers that already saved on close return before this.
@@ -126,10 +134,8 @@ static void apply_live_settings(nbt::app::Lifecycle&lc,bool startup){
     const char*dm=cur[4][0]?cur[4]:(have_marker?marker[4]:"auto");
     snprintf(buf,sizeof buf,"units=%s\nshift_rpm=%s\nmode=%s\n"
              "warm_target=%s\ndme_mode=%s\n",u,r,md,wt,dm);
-    char tmp[544]; snprintf(tmp,sizeof tmp,"%s.tmp",g_live_path);
-    FILE*f=fopen(tmp,"w");
-    if(f){ fputs(buf,f); fflush(f); fsync(fileno(f));
-      if(fclose(f)==0) rename(tmp,g_live_path); else remove(tmp); } }
+    if(g_writer.submit(g_live_path,buf,strlen(buf)))
+      g_save_pending=true; }
 }
 // Controller: OPTION opens/closes Options, wheel scrolls (menu) / cycles
 // page (main) / changes value (editing), push selects, tilts adjust,
@@ -245,10 +251,15 @@ static void poll_car_data(nbt::app::CarData&car,uint64_t t){
   static int last_gear_code=-999;
   for(int i=0;i<4;i++){ char v[201]; uint64_t seq=0;
     if(i==1&&t-last_temp<1000) continue;
+    if((i==2||i==3)&&t%100>=50) continue;  // speed/gear 10 Hz, RPM 20 Hz
     if(!car.read(kNames[i],v,sizeof v,&seq)) continue;
     if(i==1) last_temp=t;
-    if(strcmp(v,last[i])){ snprintf(last[i],sizeof last[i],"%s",v);
+    bool changed=strcmp(v,last[i])!=0;
+    if(changed){ snprintf(last[i],sizeof last[i],"%s",v);
       if(i==0) g_cd_rpm_changes++; }
+    // RPM/speed timestamp only on real change: refreshing at_ms on
+    // an unchanged CDS value hid stalls and flipped sources.
+    if((i==0||i==2)&&!changed) continue;
     pthread_mutex_lock(&g_mu);
     switch(i){
       case 0: g_state.cd_rpm=dec_cd_rpm(v,t); break;
@@ -272,13 +283,13 @@ static void* car_data_thread(void*){
   nbt::app::CarData car; const bool car_ok=car.init();
   pthread_mutex_lock(&g_mu); g_state.car_data_ok=car_ok;
   pthread_mutex_unlock(&g_mu);
-  nbt::app::log_info("mdeck-shift car-data %s (10 Hz thread)",
+  nbt::app::log_info("mdeck-shift car-data %s (20 Hz thread)",
     car_ok?"ready":"unavailable");
   while(g_run){
     uint64_t t=nbt::app::monotonic_ms();
     if(car_ok) poll_car_data(car,t);
     uint64_t el=nbt::app::monotonic_ms()-t;
-    if(el<100) usleep((useconds_t)(100-el)*1000); }
+    if(el<50) usleep((useconds_t)(50-el)*1000); } // 20 Hz CDS RPM
   return NULL; }
 
 // Page-aware diag polling (0.3.6). 0.3.5 car log: ~244 ms cycle,
@@ -301,21 +312,27 @@ static void* poll_thread(void*){
   int level[2]={1,1}; int reject_streak[2]={0,0};
   int timeout_streak[2]={0,0}; uint64_t level_changed[2]={0,0};
   uint64_t cycle=0; uint64_t last_diag=0;
-  uint64_t stat_at=0; int stat_cycles=0;
+  uint64_t stat_at=0; int stat_cycles=0; // set on first cycle
   uint64_t stat_cycle_ms=0,stat_max_ms=0;
   int stat_diag_reqs=0; uint64_t stat_diag_ms=0;
   while(g_run){
     int mode=g_mode_poll;
     int interval=shift_diag_interval_ms(mode,g_menu_open_poll);
     uint64_t now=nbt::app::monotonic_ms();
+    if(interval>0&&mode!=kPageWarm&&!g_menu_open_poll){
+      pthread_mutex_lock(&g_mu); bool cd_fresh=
+        fresh_window(g_state.cd_rpm,now,1000); pthread_mutex_unlock(&g_mu);
+      if(!cd_fresh) interval=0; }  // CDS dead: diag fallback continuous
     if(interval>0&&last_diag&&now-last_diag<(uint64_t)interval){
-      usleep(100000); continue; }  // page shows car-data; diag at pace
+      usleep(20000); continue; }  // CDS primary; diag at pace
     uint64_t t=now; last_diag=t; cycle++;
     bool warm=(mode==kPageWarm&&!g_menu_open_poll);
     bool skip_bank[2]={false,false}; int res[2]={0,0};
     bool probed[2]={false,false};
     if(diag_ok){
       for(int b=0;b<2;b++){
+        if(!warm&&g_dme_mode!=kDmeSingle&&b!=(int)(cycle%2))
+          continue;  // alternate banks: 1 diag req/cycle, halved load
         if(g_dme_mode==kDmeSingle&&b==1){ skip_bank[b]=true; continue; }
         if(det.presence[b]==kDmeAbsent&&g_dme_mode!=kDmeTwin&&
            t-last_probe[b]<kDmeReprobeMs){ skip_bank[b]=true; continue; }
@@ -403,21 +420,23 @@ static void* poll_thread(void*){
     uint64_t elapsed=nbt::app::monotonic_ms()-t;
     stat_cycles++; stat_cycle_ms+=elapsed;
     if(elapsed>stat_max_ms) stat_max_ms=elapsed;
-    if(t-stat_at>=30000&&stat_cycles>0){ stat_at=t;
-      nbt::app::log_info("poll: %d cycles/30s avg %llums max %llums "
+    if(!stat_at) stat_at=t;
+    if(t-stat_at>=30000&&stat_cycles>0){
+      nbt::app::log_info("poll: %d cycles/%llus avg %llums max %llums "
         "diag %d req avg %llums multi %d/%d mode %s "
         "cd-rpm-changes %d",
-        stat_cycles,(unsigned long long)(stat_cycle_ms/stat_cycles),
+        stat_cycles,(unsigned long long)((t-stat_at)/1000),
+        (unsigned long long)(stat_cycle_ms/stat_cycles),
         (unsigned long long)stat_max_ms,stat_diag_reqs,
         (unsigned long long)(stat_diag_reqs?
           stat_diag_ms/stat_diag_reqs:0),
         level[0],level[1],mode_name(mode),g_cd_rpm_changes);
-      stat_cycles=0; stat_cycle_ms=0; stat_max_ms=0;
+      stat_at=t; stat_cycles=0; stat_cycle_ms=0; stat_max_ms=0;
       stat_diag_reqs=0; stat_diag_ms=0; g_cd_rpm_changes=0; }
-    if(diag_ok&&res[0]<=0&&res[1]<=0&&g_dme_mode!=kDmeSingle&&
+    if(diag_ok&&probed[0]&&probed[1]&&res[0]<=0&&res[1]<=0&&g_dme_mode!=kDmeSingle&&
        !skip_bank[0]&&!skip_bank[1])
       usleep(500000);  // both DMEs silent: back off
-    else if(warm&&elapsed<150) usleep((useconds_t)(150-elapsed)*1000); }
+    else if(elapsed<100) usleep((useconds_t)(100-elapsed)*1000); } // pace: max ~10 diag cycles/s, 30fps render unchanged
   diag.cancel(); return NULL; }
 static const char* kVS="attribute vec2 p;varying vec2 v;void main(){v=p*0.5+0.5;gl_Position=vec4(p,0.,1.);}";
 static const char* kFS="precision mediump float;varying vec2 v;uniform sampler2D t;"
@@ -452,7 +471,9 @@ int main(int argc,char**argv){
   pthread_t cdth; bool have_cd=false;
   if(!sim && lc.is_user_mode()){
     have_th=pthread_create(&th,NULL,poll_thread,NULL)==0;
-    have_cd=pthread_create(&cdth,NULL,car_data_thread,NULL)==0; }
+    have_cd=pthread_create(&cdth,NULL,car_data_thread,NULL)==0;
+    if(!have_th) nbt::app::log_info("WARNING diag poll thread failed to start");
+    if(!have_cd) nbt::app::log_info("WARNING car-data thread failed to start"); }
   // Heartbeat: Beat keeps the manager heartbeat up (250 ms thread, max
   // 30 s) while GL shader compile/link blocks the main loop after
   // send_ready(); the frame loop itself ticks every frame and diag
@@ -480,10 +501,11 @@ int main(int argc,char**argv){
       "(optional grant missing; controller fallback active)",
       lc.bridge_caps());
   ShiftSmooth smooth; uint64_t frame_stat_at=0; int frame_count=0;
-  uint64_t frame_ms_sum=0;
+  uint64_t frame_ms_sum=0; uint64_t frame_ms_max=0;
+  uint64_t next_frame=0;
   while(!lc.stopping()){
     uint64_t frame_start=nbt::app::monotonic_ms();
-    uint64_t now=frame_start; lc.tick(now,NULL,NULL); // heartbeat before swap
+    uint64_t now=frame_start; lc.tick(now,NULL,NULL); save_poll(); // heartbeat before swap
     nbt::app::HostEvent ev; while(video.poll_event(&ev)){
       bool was_open=g_ui.menu_open;
       if(ev.type==nbt::app::HostEvent::kClose) lc.request_stop();
@@ -532,11 +554,23 @@ int main(int argc,char**argv){
     // 30 fps cap pacing: sleep only the frame remainder
     // (was fixed 40 ms after render -- choppy dials).
     { uint64_t el=nbt::app::monotonic_ms()-frame_start;
-      frame_count++; frame_ms_sum+=el;
-      if(frame_start-frame_stat_at>=30000&&frame_count>0){
-        nbt::app::log_info("frame: %d frames/30s avg %llums (30fps cap)",
-          frame_count,(unsigned long long)(frame_ms_sum/frame_count));
-        frame_stat_at=frame_start; frame_count=0; frame_ms_sum=0; }
-      if(el<33) usleep((useconds_t)(33-el)*1000); } } // 30fps cap
-  g_run=false; { nbt::app::Lifecycle::Beat beat(lc); if(have_th) pthread_join(th,NULL); if(have_cd) pthread_join(cdth,NULL); }
+      if(!frame_stat_at) frame_stat_at=frame_start;  // skip startup frame
+      else { frame_count++; frame_ms_sum+=el;
+        if(el>frame_ms_max) frame_ms_max=el;
+        if(frame_start-frame_stat_at>=30000&&frame_count>0){
+          nbt::app::log_info("frame: %d frames/%llus render avg %llums "
+            "max %llums (30fps cap)",frame_count,
+            (unsigned long long)((frame_start-frame_stat_at)/1000),
+            (unsigned long long)(frame_ms_sum/frame_count),
+            (unsigned long long)frame_ms_max);
+          frame_stat_at=frame_start; frame_count=0; frame_ms_sum=0;
+          frame_ms_max=0; } }
+      if(!next_frame) next_frame=frame_start+33; else next_frame+=33;
+      uint64_t done=nbt::app::monotonic_ms();
+      if(next_frame>done) usleep((useconds_t)(next_frame-done)*1000);
+      else next_frame=done; } } // 30fps deadline, no catch-up burst
+  g_run=false; { nbt::app::Lifecycle::Beat beat(lc);
+    if(have_th) pthread_join(th,NULL); if(have_cd) pthread_join(cdth,NULL);
+    if(g_save_pending) nbt::app::log_info("settings: final write %s",
+      g_writer.finish(NULL,NULL)?"saved":"FAILED"); }
   video.shutdown(); lc.close_fds(); return 0; }

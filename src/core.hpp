@@ -277,16 +277,20 @@ inline bool effective_rpm(const State&s,uint64_t now_ms,float*out,
   if(from_cd)*from_cd=false; return false; }
 inline bool effective_rpm(const State&s,uint64_t now_ms,float*out,bool*from_cd){
   return effective_rpm(s,now_ms,out,from_cd,-1); }
-// Fast RPM: car-data (20 Hz thread) younger than 500 ms beats diag
-// RPM for the big dial/lamps; diag banks drive R/L pill + fallback.
+// Fast RPM (Moe car 2026-12-19 log): diag requests took ~1013 ms
+// EACH sequentially (2027 ms twin cycle), while CDS RPM changed 14x
+// in that first cycle. CDS is therefore primary for dial/lamps while
+// its last CHANGE is <=1000 ms old; diag banks drive R/L pill and
+// fallback only. Never flip back to diag just because a slow diag
+// sample landed -- that was the jump/stall.
 inline bool effective_rpm_fast(const State&s,uint64_t now_ms,float*out,
                                bool*from_cd,int single_bank){
-  if(fresh_window(s.cd_rpm,now_ms,500)){ *out=s.cd_rpm.value;
+  if(fresh_window(s.cd_rpm,now_ms,1000)){ *out=s.cd_rpm.value;
     if(from_cd)*from_cd=true; return true; }
   return effective_rpm(s,now_ms,out,from_cd,single_bank); }
 // Lamps from HIGHER bank rpm (never averaged); flash if either at shift point.
 inline int shift_lamps(float rpm,float shift_rpm,int total){
-  if(rpm<shift_rpm-2500) return 0;
+  if(!(rpm==rpm)||rpm<shift_rpm-2500) return 0;
   float f=(rpm-(shift_rpm-2500))/2500.0f; if(f>1)f=1;
   int n=(int)(f*total+0.5f); return n<0?0:(n>total?total:n); }
 inline bool shift_flash(float r,float l,float shift_rpm,uint64_t now_ms){

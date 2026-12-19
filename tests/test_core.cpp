@@ -276,6 +276,8 @@ int main(){
     CK(!apply_live_setting(s,NULL,"mph"));
     CK(!apply_live_setting(s,"units",NULL)); }
   CK(live_should_apply(false,false,false,true));    // changed while running
+  CK(live_should_apply(false,true,false,true));     // running: changed key applies
+  CK(!live_should_apply(false,true,true,true));     // running: unchanged key must not clobber OPTIONS
   CK(live_should_apply(true,true,false,true));      // phone edit while closed
   CK(!live_should_apply(true,true,true,true));      // unchanged: OPTIONS win
   CK(!live_should_apply(true,false,false,true));    // first record: OPTIONS win
@@ -504,17 +506,18 @@ int main(){
     CK(ui_back(u)==kUiExitApp); }         // Back exits from body
   // Page-aware diag intervals.
   CK(shift_diag_interval_ms(kPageWarm,false)==0);
-  CK(shift_diag_interval_ms(kPageFull,false)==500);
-  CK(shift_diag_interval_ms(kPageGear,false)==500);
+  CK(shift_diag_interval_ms(kPageFull,false)==1000);
+  CK(shift_diag_interval_ms(kPageGear,false)==1000);
   CK(shift_diag_interval_ms(kPageRpm,false)==1000);
   CK(shift_diag_interval_ms(kPageLaunch,false)==1000);
   CK(shift_diag_interval_ms(kPageWarm,true)==1000);
-  // Fast RPM: fresh car-data beats diag, stale falls back.
+  // Fast RPM: CDS primary (diag ~1s/req in car log), diag fallback.
   { State st; float out=0; bool cd=false;
     st.bank[0].rpm.valid=true; st.bank[0].rpm.value=3000;
     st.bank[0].rpm.at_ms=1000;
     st.cd_rpm.valid=true; st.cd_rpm.value=3100; st.cd_rpm.at_ms=1400;
     CK(effective_rpm_fast(st,1500,&out,&cd,-1)&&cd&&near(out,3100));
+    CK(effective_rpm_fast(st,2300,&out,&cd,-1)&&cd&&near(out,3100));
     CK(effective_rpm_fast(st,2500,&out,&cd,-1)&&!cd&&near(out,3000)); }
 
   // CritDamp step response: monotonic, no overshoot, fast settle.
